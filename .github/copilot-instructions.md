@@ -1,0 +1,13 @@
+<!-- Custom instructions for VideoMocap project -->
+- This is a Python project for live motion capture from multi-camera video
+- Uses EasyMocap / MediaPipe for pose estimation and SMPL body model fitting
+- Streams mocap data to Unreal Engine via LiveLink UDP protocol
+- UI built with PyQt5
+- Config is in config.yaml (YAML format)
+- Entry point: main.py
+- Build/run: `python main.py` (with GUI) or `python main.py --no-ui` (headless)
+- Install deps: `pip install -r requirements.txt`
+- Use type hints and dataclasses for data structures
+- Follow PEP 8 style conventions
+- Use logging module (not print) for diagnostics
+- Camera capture runs in background threads; Qt event loop on main thread

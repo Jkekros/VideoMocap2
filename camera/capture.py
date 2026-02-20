@@ -1,0 +1,186 @@
+"""
+camera.capture
+==============
+Multi-camera video capture with synchronised frame retrieval.
+
+Each camera runs in its own thread so that slow USB / network cameras
+do not block the pipeline.  ``CameraManager`` orchestrates all cameras
+and returns a dict of *{camera_id: frame}* each tick.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Union
+
+import cv2
+import numpy as np
+
+from .ndi_capture import NDIStream
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+#  Single camera stream (threaded)
+# ---------------------------------------------------------------------------
+@dataclass
+class CameraStream:
+    """Threaded wrapper around ``cv2.VideoCapture``."""
+
+    source: Union[int, str]
+    cam_id: int = 0
+    width: int = 1280
+    height: int = 720
+    fps: int = 30
+
+    # ---- internal state (set after start) ----
+    _cap: Optional[cv2.VideoCapture] = field(default=None, repr=False)
+    _frame: Optional[np.ndarray] = field(default=None, repr=False)
+    _timestamp: float = field(default=0.0, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _running: bool = field(default=False, repr=False)
+    _thread: Optional[threading.Thread] = field(default=None, repr=False)
+
+    # ------------------------------------------------------------------
+    def open(self) -> bool:
+        """Open the video source and apply resolution / fps settings."""
+        self._cap = cv2.VideoCapture(self.source)
+        if not self._cap.isOpened():
+            logger.error("Camera %s: failed to open source %s", self.cam_id, self.source)
+            return False
+
+        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        self._cap.set(cv2.CAP_PROP_FPS, self.fps)
+
+        actual_w = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        actual_h = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        logger.info(
+            "Camera %s opened: source=%s  resolution=%dx%d",
+            self.cam_id, self.source, actual_w, actual_h,
+        )
+        return True
+
+    # ------------------------------------------------------------------
+    def start(self) -> None:
+        """Begin background capture thread."""
+        if self._cap is None or not self._cap.isOpened():
+            if not self.open():
+                return
+        self._running = True
+        self._thread = threading.Thread(target=self._capture_loop, daemon=True)
+        self._thread.start()
+        logger.info("Camera %s: capture thread started.", self.cam_id)
+
+    def stop(self) -> None:
+        """Stop capture thread and release resources."""
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+        if self._cap is not None:
+            self._cap.release()
+        logger.info("Camera %s: stopped.", self.cam_id)
+
+    # ------------------------------------------------------------------
+    def _capture_loop(self) -> None:
+        while self._running:
+            if self._cap is None:
+                break
+            ret, frame = self._cap.read()
+            if not ret:
+                logger.warning("Camera %s: failed to read frame.", self.cam_id)
+                time.sleep(0.01)
+                continue
+            with self._lock:
+                self._frame = frame
+                self._timestamp = time.time()
+
+    # ------------------------------------------------------------------
+    def read(self) -> tuple[Optional[np.ndarray], float]:
+        """Return the latest frame and its timestamp (thread-safe)."""
+        with self._lock:
+            if self._frame is None:
+                return None, 0.0
+            return self._frame.copy(), self._timestamp
+
+    @property
+    def is_open(self) -> bool:
+        return self._cap is not None and self._cap.isOpened()
+
+
+# ---------------------------------------------------------------------------
+#  Camera manager — orchestrates multiple streams
+# ---------------------------------------------------------------------------
+class CameraManager:
+    """
+    High-level manager that owns *N* ``CameraStream`` instances and
+    provides a single ``grab_sync()`` call that returns frames from
+    every active camera.
+    """
+
+    def __init__(
+        self,
+        sources: List[Union[int, str]],
+        width: int = 1280,
+        height: int = 720,
+        fps: int = 30,
+    ) -> None:
+        self.streams: Dict[int, Any] = {}  # CameraStream or NDIStream
+        for idx, src in enumerate(sources):
+            if isinstance(src, str) and src.lower().startswith("ndi://"):
+                # NDI source — format: "ndi://SourceName" or "ndi://" for auto
+                ndi_name = src[6:]  # strip "ndi://"
+                self.streams[idx] = NDIStream(
+                    source_name=ndi_name, cam_id=idx,
+                    width=width, height=height,
+                )
+            else:
+                self.streams[idx] = CameraStream(
+                    source=src, cam_id=idx,
+                    width=width, height=height, fps=fps,
+                )
+
+    # ------------------------------------------------------------------
+    def start_all(self) -> None:
+        """Open and start every camera stream."""
+        for stream in self.streams.values():
+            stream.start()
+
+    def stop_all(self) -> None:
+        """Stop and release every camera stream."""
+        for stream in self.streams.values():
+            stream.stop()
+
+    # ------------------------------------------------------------------
+    def grab_sync(self) -> Dict[int, np.ndarray]:
+        """
+        Grab the latest frame from each camera.
+
+        Returns
+        -------
+        dict
+            ``{cam_id: np.ndarray}`` — only cameras that returned a
+            valid frame are included.
+        """
+        frames: Dict[int, np.ndarray] = {}
+        for cam_id, stream in self.streams.items():
+            frame, _ts = stream.read()
+            if frame is not None:
+                frames[cam_id] = frame
+        return frames
+
+    # ------------------------------------------------------------------
+    @property
+    def num_cameras(self) -> int:
+        return len(self.streams)
+
+    def __enter__(self):
+        self.start_all()
+        return self
+
+    def __exit__(self, *_: Any):
+        self.stop_all()

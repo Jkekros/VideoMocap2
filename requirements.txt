@@ -1,0 +1,15 @@
+# Core dependencies
+numpy>=1.24.0
+opencv-python>=4.8.0
+mediapipe>=0.10.0
+
+# UI
+PyQt5>=5.15.0
+
+# Utilities
+PyYAML>=6.0
+scipy>=1.10.0
+dataclasses-json>=0.6.0
+
+# NDI input (optional — install NDI Tools from https://ndi.video/tools/)
+# No pip package needed; the app loads the NDI runtime DLL directly via ctypes.

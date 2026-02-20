@@ -1,0 +1,33 @@
+cameras:
+  sources:
+  - 1
+  width: 1280
+  height: 720
+  fps: 30
+  calibration_file: null
+gloves:
+  enabled: false
+  host: 0.0.0.0
+  port: 7777
+  protocol: json
+mocap:
+  keypoint_engine: mediapipe
+  triangulation:
+    min_cameras: 2
+    reproj_threshold: 10
+unreal:
+  enabled: true
+  host: 127.0.0.1
+  port: 11111
+  subject_name: VideoMocapSubject
+  convert_coordinates: true
+  max_send_rate: 0
+  protocol: livelink_udp
+ui:
+  enabled: true
+  show_skeleton_overlay: true
+  show_3d_viewport: true
+  dark_mode: true
+logging:
+  level: INFO
+  file: videomocap.log

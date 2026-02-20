@@ -1,0 +1,47 @@
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+*.egg-info/
+*.egg
+dist/
+build/
+*.whl
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Logs
+*.log
+
+# Config overrides
+config.local.yaml
+
+# EasyMocap build artifacts
+EasyMocap/build/
+EasyMocap/*.egg-info/
+
+# SMPL model data (large binary files)
+EasyMocap/data/smplx/*.pkl
+EasyMocap/data/smplx/*.npz
+
+# Calibration output
+*.npz
+!EasyMocap/data/**/*.npz
