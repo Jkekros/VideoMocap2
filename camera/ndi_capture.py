@@ -48,6 +48,13 @@ class NDIStream:
     _thread: Optional[threading.Thread] = field(default=None, repr=False)
     _recv: Optional[ndi_runtime.NDIReceiver] = field(default=None, repr=False)
 
+    # monitoring stats
+    _stats_fps: float = field(default=0.0, repr=False)
+    _stats_latency_ms: float = field(default=0.0, repr=False)
+    _stats_frame_count: int = field(default=0, repr=False)
+    _stats_timer: float = field(default=0.0, repr=False)
+    _stats_status: str = field(default="offline", repr=False)
+
     def start(self) -> None:
         """Find the NDI source and start receiving frames."""
         if not ndi_runtime.is_available():
@@ -96,6 +103,7 @@ class NDIStream:
 
     def stop(self) -> None:
         self._running = False
+        self._stats_status = "offline"
         if self._thread:
             self._thread.join(timeout=3.0)
         if self._recv is not None:
@@ -106,6 +114,9 @@ class NDIStream:
 
     def _capture_loop(self) -> None:
         assert self._recv is not None
+        self._stats_timer = time.time()
+        self._stats_frame_count = 0
+        self._stats_status = "connecting"
 
         while self._running:
             vf = self._recv.capture_video(timeout_ms=100)
@@ -159,6 +170,17 @@ class NDIStream:
                     self._frame = frame
                     self._timestamp = time.time()
 
+                # Update stats
+                now = time.time()
+                self._stats_frame_count += 1
+                elapsed = now - self._stats_timer
+                if elapsed >= 1.0:
+                    self._stats_fps = self._stats_frame_count / elapsed
+                    self._stats_frame_count = 0
+                    self._stats_timer = now
+                self._stats_latency_ms = (now - self._timestamp) * 1000.0
+                self._stats_status = "live"
+
             except Exception as exc:
                 logger.warning("NDI cam %s: frame decode error: %s", self.cam_id, exc)
             finally:
@@ -174,3 +196,15 @@ class NDIStream:
     @property
     def is_open(self) -> bool:
         return self._running and self._recv is not None and self._recv.is_connected
+
+    @property
+    def stats(self) -> dict:
+        """Return current monitoring stats for this stream."""
+        return {
+            "fps": round(self._stats_fps, 1),
+            "latency_ms": round(self._stats_latency_ms, 1),
+            "status": self._stats_status if self._running else "offline",
+            "resolution": f"{self.width}x{self.height}",
+            "source": self.source_name or "NDI",
+            "kind": "NDI",
+        }

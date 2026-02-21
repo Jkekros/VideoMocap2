@@ -48,6 +48,13 @@ class CameraStream:
     _running: bool = field(default=False, repr=False)
     _thread: Optional[threading.Thread] = field(default=None, repr=False)
 
+    # ---- monitoring stats ----
+    _stats_fps: float = field(default=0.0, repr=False)
+    _stats_latency_ms: float = field(default=0.0, repr=False)
+    _stats_frame_count: int = field(default=0, repr=False)
+    _stats_timer: float = field(default=0.0, repr=False)
+    _stats_status: str = field(default="offline", repr=False)
+
     # ------------------------------------------------------------------
     def open(self, retries: int = 3, retry_delay: float = 0.5) -> bool:
         """
@@ -111,6 +118,7 @@ class CameraStream:
     def stop(self) -> None:
         """Stop capture thread and release resources."""
         self._running = False
+        self._stats_status = "offline"
         if self._thread is not None:
             self._thread.join(timeout=3.0)
         if self._cap is not None:
@@ -119,17 +127,32 @@ class CameraStream:
 
     # ------------------------------------------------------------------
     def _capture_loop(self) -> None:
+        self._stats_timer = time.time()
+        self._stats_frame_count = 0
+        self._stats_status = "connecting"
         while self._running:
             if self._cap is None:
                 break
             ret, frame = self._cap.read()
             if not ret:
+                self._stats_status = "no signal"
                 logger.warning("Camera %s: failed to read frame.", self.cam_id)
                 time.sleep(0.01)
                 continue
+            now = time.time()
             with self._lock:
                 self._frame = frame
-                self._timestamp = time.time()
+                self._timestamp = now
+
+            # Update FPS / latency stats
+            self._stats_frame_count += 1
+            elapsed = now - self._stats_timer
+            if elapsed >= 1.0:
+                self._stats_fps = self._stats_frame_count / elapsed
+                self._stats_frame_count = 0
+                self._stats_timer = now
+            self._stats_latency_ms = 0.0  # local USB has negligible capture latency
+            self._stats_status = "live"
 
     # ------------------------------------------------------------------
     def read(self) -> tuple[Optional[np.ndarray], float]:
@@ -142,6 +165,21 @@ class CameraStream:
     @property
     def is_open(self) -> bool:
         return self._cap is not None and self._cap.isOpened()
+
+    @property
+    def stats(self) -> Dict[str, Any]:
+        """Return current monitoring stats for this stream."""
+        kind = "NDI" if isinstance(self.source, str) and str(self.source).startswith("ndi://") else (
+            "RTSP" if isinstance(self.source, str) and str(self.source).startswith("rtsp") else "USB"
+        )
+        return {
+            "fps": round(self._stats_fps, 1),
+            "latency_ms": round(self._stats_latency_ms, 1),
+            "status": self._stats_status if self._running else "offline",
+            "resolution": f"{self.width}x{self.height}",
+            "source": str(self.source),
+            "kind": kind,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +242,11 @@ class CameraManager:
             if frame is not None:
                 frames[cam_id] = frame
         return frames
+
+    # ------------------------------------------------------------------
+    def get_stats(self) -> Dict[int, Dict[str, Any]]:
+        """Return monitoring stats for all streams: ``{cam_id: stats_dict}``."""
+        return {cam_id: stream.stats for cam_id, stream in self.streams.items()}
 
     # ------------------------------------------------------------------
     @property

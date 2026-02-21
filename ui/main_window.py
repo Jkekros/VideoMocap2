@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 class CameraWidget(QtWidgets.QLabel):
-    """Displays a single camera feed with optional skeleton overlay."""
+    """Displays a single camera feed with optional skeleton overlay and monitoring HUD."""
 
     def __init__(self, cam_id: int, parent=None):
         super().__init__(parent)
@@ -41,6 +41,11 @@ class CameraWidget(QtWidgets.QLabel):
         self.setText(f"Camera {cam_id} — waiting for frames...")
         self._skeleton: Optional[Skeleton] = None
         self._has_frame = False
+        self._stats: Optional[dict] = None
+
+    def update_stats(self, stats: dict) -> None:
+        """Update the monitoring stats for this camera widget."""
+        self._stats = stats
 
     def update_frame(self, frame: np.ndarray, skeleton: Optional[Skeleton] = None) -> None:
         if not self._has_frame:
@@ -52,12 +57,83 @@ class CameraWidget(QtWidgets.QLabel):
         if skeleton is not None:
             self._draw_skeleton(display, skeleton)
 
+        # Draw monitoring HUD overlay
+        self._draw_monitoring_hud(display)
+
         # Convert BGR → RGB → QImage
         rgb = cv2.cvtColor(display, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb.shape
         qimg = QtGui.QImage(rgb.data, w, h, ch * w, QtGui.QImage.Format_RGB888)
         pixmap = QtGui.QPixmap.fromImage(qimg)
         self.setPixmap(pixmap.scaled(self.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation))
+
+    def _draw_monitoring_hud(self, image: np.ndarray) -> None:
+        """Draw a semi-transparent monitoring overlay on the frame."""
+        h, w = image.shape[:2]
+        stats = self._stats
+
+        # Determine status and colour
+        if stats:
+            status = stats.get("status", "offline")
+            fps = stats.get("fps", 0.0)
+            latency = stats.get("latency_ms", 0.0)
+            resolution = stats.get("resolution", "")
+            kind = stats.get("kind", "")
+        else:
+            status = "starting"
+            fps = 0.0
+            latency = 0.0
+            resolution = ""
+            kind = ""
+
+        # Status colour: green=live, yellow=connecting, red=offline/no signal
+        if status == "live":
+            status_color = (0, 200, 0)       # green
+            dot_color = (0, 255, 0)
+        elif status in ("connecting", "starting"):
+            status_color = (0, 200, 200)     # yellow
+            dot_color = (0, 255, 255)
+        else:
+            status_color = (0, 0, 200)       # red
+            dot_color = (0, 0, 255)
+
+        # Background bar (semi-transparent)
+        bar_h = 58
+        overlay = image[:bar_h, :].copy()
+        cv2.rectangle(image, (0, 0), (w, bar_h), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.3, image[:bar_h, :], 0.7, 0, image[:bar_h, :])
+
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.50
+        thickness = 1
+
+        # Status dot
+        cv2.circle(image, (14, 16), 6, dot_color, -1)
+
+        # Status text
+        status_text = status.upper()
+        cv2.putText(image, status_text, (26, 20), font, font_scale, status_color, thickness, cv2.LINE_AA)
+
+        # Camera label (top-right)
+        cam_label = f"CAM {self.cam_id}"
+        if kind:
+            cam_label += f" [{kind}]"
+        label_size = cv2.getTextSize(cam_label, font, font_scale, thickness)[0]
+        cv2.putText(image, cam_label, (w - label_size[0] - 10, 20), font, font_scale, (200, 200, 200), thickness, cv2.LINE_AA)
+
+        # Second line: FPS | Latency | Resolution
+        line2_y = 44
+        fps_text = f"FPS: {fps:.1f}"
+        cv2.putText(image, fps_text, (10, line2_y), font, font_scale, (220, 220, 220), thickness, cv2.LINE_AA)
+
+        lat_text = f"Lat: {latency:.0f}ms"
+        cv2.putText(image, lat_text, (130, line2_y), font, font_scale, (220, 220, 220), thickness, cv2.LINE_AA)
+
+        if resolution:
+            cv2.putText(image, resolution, (260, line2_y), font, font_scale, (180, 180, 180), thickness, cv2.LINE_AA)
+
+        # Bottom-left thin separator line
+        cv2.line(image, (0, bar_h - 1), (w, bar_h - 1), status_color, 1)
 
     def _draw_skeleton(self, image: np.ndarray, skeleton: Skeleton) -> None:
         """Draw 2-D projected skeleton on the camera frame."""
@@ -162,6 +238,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # Signals for thread-safe GUI updates
     _sig_frame = QtCore.pyqtSignal(int, np.ndarray)
     _sig_skeleton = QtCore.pyqtSignal(object)
+    _sig_stats = QtCore.pyqtSignal(dict)  # {cam_id: stats_dict}
     cameras_changed = QtCore.pyqtSignal(list)  # emitted when user changes camera sources
 
     def __init__(self, num_cameras: int = 1, active_sources=None, parent=None):
@@ -272,6 +349,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _connect_signals(self) -> None:
         self._sig_frame.connect(self._on_frame)
         self._sig_skeleton.connect(self._on_skeleton)
+        self._sig_stats.connect(self._on_stats)
 
     def _on_frame(self, cam_id: int, frame: np.ndarray) -> None:
         if cam_id in self.camera_widgets:
@@ -285,6 +363,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 # Re-render needs the frame — handled by pipeline
                 pass
 
+    def _on_stats(self, all_stats: dict) -> None:
+        """Update per-camera monitoring stats."""
+        for cam_id, stats in all_stats.items():
+            if cam_id in self.camera_widgets:
+                self.camera_widgets[cam_id].update_stats(stats)
+
     # ------------------------------------------------------------------
     #  Public API (called from the pipeline thread)
     # ------------------------------------------------------------------
@@ -295,6 +379,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def push_skeleton(self, skeleton: Skeleton) -> None:
         """Thread-safe: emit signal to update skeleton view."""
         self._sig_skeleton.emit(skeleton)
+
+    def push_stats(self, stats: dict) -> None:
+        """Thread-safe: emit signal to update per-camera monitoring stats."""
+        self._sig_stats.emit(stats)
 
     def set_fps(self, fps: float) -> None:
         self.lbl_fps.setText(f"FPS: {fps:.1f}")

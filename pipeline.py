@@ -153,6 +153,13 @@ class Pipeline:
                 for cam_id, frame in frames.items():
                     self.ui.push_frame(cam_id, frame)
 
+                # Push per-camera stats to UI
+                try:
+                    stats = self.camera_mgr.get_stats()
+                    self.ui.push_stats(stats)
+                except Exception:
+                    pass
+
             # Mocap processing
             skeletons = self.processor.process_frames(frames)
 
