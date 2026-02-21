@@ -135,45 +135,52 @@ class Pipeline:
         """Main capture → process → send loop (runs in worker thread)."""
         _empty_count = 0
         while self._running:
-            frames = self.camera_mgr.grab_sync()
-            if not frames:
-                _empty_count += 1
-                if _empty_count == 60:  # ~0.3 s worth of empty grabs
-                    logger.warning(
-                        "Pipeline: no frames from any camera after %d grabs. "
-                        "Check that cameras are connected.",
-                        _empty_count,
-                    )
-                time.sleep(0.005)
-                continue
-            _empty_count = 0
+            try:
+                frames = self.camera_mgr.grab_sync()
+                if not frames:
+                    _empty_count += 1
+                    if _empty_count == 60:  # ~0.3 s worth of empty grabs
+                        logger.warning(
+                            "Pipeline: no frames from any camera after %d grabs. "
+                            "Check that cameras are connected.",
+                            _empty_count,
+                        )
+                    time.sleep(0.005)
+                    continue
+                _empty_count = 0
 
-            # Push raw frames to UI
-            if self.ui:
-                for cam_id, frame in frames.items():
-                    self.ui.push_frame(cam_id, frame)
-
-                # Push per-camera stats to UI
-                try:
-                    stats = self.camera_mgr.get_stats()
-                    self.ui.push_stats(stats)
-                except Exception:
-                    pass
-
-            # Mocap processing
-            skeletons = self.processor.process_frames(frames)
-
-            # The on_skeleton callback handles LiveLink + UI updates.
-
-            # FPS calculation
-            self._frame_count += 1
-            elapsed = time.time() - self._fps_timer
-            if elapsed >= 1.0:
-                self._current_fps = self._frame_count / elapsed
-                self._frame_count = 0
-                self._fps_timer = time.time()
+                # Push raw frames to UI
                 if self.ui:
-                    self.ui.set_fps(self._current_fps)
+                    for cam_id, frame in frames.items():
+                        self.ui.push_frame(cam_id, frame)
+
+                    # Push per-camera stats to UI
+                    try:
+                        stats = self.camera_mgr.get_stats()
+                        self.ui.push_stats(stats)
+                    except Exception:
+                        pass
+
+                # Mocap processing
+                try:
+                    self.processor.process_frames(frames)
+                except Exception as proc_err:
+                    logger.error("Pipeline: processing error: %s", proc_err, exc_info=True)
+
+                # The on_skeleton callback handles LiveLink + UI updates.
+
+                # FPS calculation
+                self._frame_count += 1
+                elapsed = time.time() - self._fps_timer
+                if elapsed >= 1.0:
+                    self._current_fps = self._frame_count / elapsed
+                    self._frame_count = 0
+                    self._fps_timer = time.time()
+                    if self.ui:
+                        self.ui.set_fps(self._current_fps)
+            except Exception as loop_err:
+                logger.error("Pipeline loop error: %s", loop_err, exc_info=True)
+                time.sleep(0.01)
 
     # ------------------------------------------------------------------
     def _on_skeleton(self, skeleton: Skeleton) -> None:

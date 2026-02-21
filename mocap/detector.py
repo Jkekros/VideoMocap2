@@ -39,12 +39,19 @@ class BaseDetector(ABC):
 
 
 # -----------------------------------------------------------------------
-#  MediaPipe Pose — lightweight, runs on CPU
+#  MediaPipe Pose — new Tasks API (0.10.x+)
 # -----------------------------------------------------------------------
-class MediaPipeDetector(BaseDetector):
-    """Uses ``mediapipe.solutions.pose`` for single-person 2-D pose."""
+import pathlib as _pathlib
 
-    # MediaPipe → SMPL-24 index mapping (approximate)
+_MODEL_PATH = str(
+    _pathlib.Path(__file__).with_name("pose_landmarker_lite.task")
+)
+
+
+class MediaPipeDetector(BaseDetector):
+    """Uses ``mediapipe.tasks.vision.PoseLandmarker`` for 2-D pose."""
+
+    # MediaPipe landmark index → SMPL-24 index mapping (approximate)
     _MP_TO_SMPL = {
         0: 15,   # nose → head
         11: 16,  # left shoulder
@@ -71,34 +78,59 @@ class MediaPipeDetector(BaseDetector):
                 "mediapipe is required for MediaPipeDetector.  "
                 "Install it with:  pip install mediapipe"
             ) from exc
-        self._mp_pose = mp.solutions.pose.Pose(
-            static_image_mode=False,
-            model_complexity=1,
-            min_detection_confidence=0.5,
+
+        if not _pathlib.Path(_MODEL_PATH).exists():
+            raise FileNotFoundError(
+                f"Pose landmarker model not found at {_MODEL_PATH}. "
+                "Download it from https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker"
+            )
+
+        options = mp.tasks.vision.PoseLandmarkerOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=_MODEL_PATH),
+            running_mode=mp.tasks.vision.RunningMode.VIDEO,
+            num_poses=1,
+            min_pose_detection_confidence=0.5,
+            min_pose_presence_confidence=0.5,
             min_tracking_confidence=0.5,
         )
+        self._landmarker = mp.tasks.vision.PoseLandmarker.create_from_options(options)
+        self._mp = mp
+        self._frame_ts_ms = 0  # monotonic timestamp for VIDEO mode
 
     def detect(self, image: np.ndarray) -> List[Detection2D]:
+        mp = self._mp
         rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        result = self._mp_pose.process(rgb)
-        if result.pose_landmarks is None:
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+        self._frame_ts_ms += 33  # ~30 fps step
+        result = self._landmarker.detect_for_video(mp_image, self._frame_ts_ms)
+
+        if not result.pose_landmarks:
             return []
 
         h, w = image.shape[:2]
-        kpts = np.zeros((24, 2), dtype=np.float32)
-        confs = np.zeros(24, dtype=np.float32)
+        detections: List[Detection2D] = []
 
-        for mp_idx, smpl_idx in self._MP_TO_SMPL.items():
-            lm = result.pose_landmarks.landmark[mp_idx]
-            kpts[smpl_idx] = [lm.x * w, lm.y * h]
-            confs[smpl_idx] = lm.visibility
+        for person_id, landmarks in enumerate(result.pose_landmarks):
+            kpts = np.zeros((24, 2), dtype=np.float32)
+            confs = np.zeros(24, dtype=np.float32)
 
-        # Approximate pelvis as midpoint of hips
-        if confs[1] > 0 and confs[2] > 0:
-            kpts[0] = (kpts[1] + kpts[2]) / 2
-            confs[0] = min(confs[1], confs[2])
+            for mp_idx, smpl_idx in self._MP_TO_SMPL.items():
+                if mp_idx < len(landmarks):
+                    lm = landmarks[mp_idx]
+                    kpts[smpl_idx] = [lm.x * w, lm.y * h]
+                    confs[smpl_idx] = lm.visibility if lm.visibility else lm.presence
 
-        return [Detection2D(keypoints=kpts, confidences=confs)]
+            # Approximate pelvis as midpoint of hips
+            if confs[1] > 0 and confs[2] > 0:
+                kpts[0] = (kpts[1] + kpts[2]) / 2
+                confs[0] = min(confs[1], confs[2])
+
+            detections.append(Detection2D(
+                keypoints=kpts, confidences=confs, person_id=person_id,
+            ))
+
+        return detections
 
 
 # -----------------------------------------------------------------------
