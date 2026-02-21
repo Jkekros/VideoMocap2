@@ -67,8 +67,21 @@ def detect_usb_cameras(max_index: int = 8) -> List[CameraInfo]:
 # ---------------------------------------------------------------------------
 #  NDI source detection
 # ---------------------------------------------------------------------------
-def detect_ndi_sources(timeout_ms: int = 5000) -> List[CameraInfo]:
-    """Scan the local network for NDI sources."""
+def detect_ndi_sources(
+    timeout_ms: int = 5000,
+    extra_ips: Optional[str] = None,
+) -> List[CameraInfo]:
+    """
+    Scan the local network for NDI sources.
+
+    Parameters
+    ----------
+    timeout_ms : int
+        Scan duration in milliseconds.
+    extra_ips : str or None
+        Comma-separated IP addresses to probe in addition to
+        mDNS auto-discovery (e.g. ``"192.168.1.50,10.0.0.22"``).
+    """
     from . import ndi_runtime
 
     found: List[CameraInfo] = []
@@ -81,18 +94,22 @@ def detect_ndi_sources(timeout_ms: int = 5000) -> List[CameraInfo]:
         logger.warning("NDI: runtime init failed.")
         return found
 
-    sources = ndi_runtime.find_sources(timeout_ms=timeout_ms)
+    sources = ndi_runtime.find_sources(
+        timeout_ms=timeout_ms, extra_ips=extra_ips
+    )
 
     for src in sources:
         name = src.p_ndi_name.decode("utf-8", errors="replace") if src.p_ndi_name else "unknown"
+        url = src.p_url_address.decode("utf-8", errors="replace") if src.p_url_address else ""
         found.append(CameraInfo(
             source=f"ndi://{name}",
             name=name,
             kind="ndi",
+            resolution=url,
         ))
 
     ndi_runtime.destroy()
-    logger.info("NDI scan: found %d source(s)", len(found))
+    logger.info("NDI scan: found %d source(s) (extra_ips=%s)", len(found), extra_ips)
     return found
 
 
@@ -122,6 +139,7 @@ def check_rtsp_source(url: str, timeout: float = 3.0) -> CameraInfo:
 def discover_all(
     max_usb: int = 8,
     ndi_timeout_ms: int = 5000,
+    ndi_extra_ips: Optional[str] = None,
     rtsp_urls: Optional[List[str]] = None,
 ) -> List[CameraInfo]:
     """
@@ -148,7 +166,7 @@ def discover_all(
 
     def _scan_ndi():
         nonlocal ndi_result
-        ndi_result = detect_ndi_sources(ndi_timeout_ms)
+        ndi_result = detect_ndi_sources(ndi_timeout_ms, extra_ips=ndi_extra_ips)
 
     t_usb = threading.Thread(target=_scan_usb)
     t_ndi = threading.Thread(target=_scan_ndi)

@@ -133,11 +133,20 @@ class Pipeline:
     # ------------------------------------------------------------------
     def _loop(self) -> None:
         """Main capture → process → send loop (runs in worker thread)."""
+        _empty_count = 0
         while self._running:
             frames = self.camera_mgr.grab_sync()
             if not frames:
+                _empty_count += 1
+                if _empty_count == 60:  # ~0.3 s worth of empty grabs
+                    logger.warning(
+                        "Pipeline: no frames from any camera after %d grabs. "
+                        "Check that cameras are connected.",
+                        _empty_count,
+                    )
                 time.sleep(0.005)
                 continue
+            _empty_count = 0
 
             # Push raw frames to UI
             if self.ui:

@@ -89,6 +89,7 @@ class CameraManagerDialog(QtWidgets.QDialog):
         self._initial_active = list(active_sources or [])
         self._discovered: List[CameraInfo] = []
         self._preview_thread: Optional[_PreviewThread] = None
+        self._ndi_extra_ips: List[str] = []  # extra IPs for NDI discovery
 
         self._build_ui()
         self._apply_theme()
@@ -119,11 +120,18 @@ class CameraManagerDialog(QtWidgets.QDialog):
         self.btn_scan.setMinimumHeight(34)
         self.btn_scan_ndi = QtWidgets.QPushButton("Scan NDI")
         self.btn_scan_ndi.setMinimumHeight(34)
+        self.btn_add_ndi_ip = QtWidgets.QPushButton("Add NDI IP")
+        self.btn_add_ndi_ip.setMinimumHeight(34)
+        self.btn_add_ndi_ip.setToolTip(
+            "Add an IP address to scan for NDI sources\n"
+            "(for devices on different subnets or when mDNS is blocked)"
+        )
         self.btn_add_rtsp = QtWidgets.QPushButton("Add RTSP URL")
         self.btn_add_rtsp.setMinimumHeight(34)
         self.lbl_scan_status = QtWidgets.QLabel("")
         btn_row.addWidget(self.btn_scan)
         btn_row.addWidget(self.btn_scan_ndi)
+        btn_row.addWidget(self.btn_add_ndi_ip)
         btn_row.addWidget(self.btn_add_rtsp)
         btn_row.addWidget(self.lbl_scan_status, stretch=1)
         root.addLayout(btn_row)
@@ -234,6 +242,7 @@ class CameraManagerDialog(QtWidgets.QDialog):
         # Connections
         self.btn_scan.clicked.connect(self._on_scan)
         self.btn_scan_ndi.clicked.connect(self._on_scan_ndi)
+        self.btn_add_ndi_ip.clicked.connect(self._on_add_ndi_ip)
         self.btn_add_rtsp.clicked.connect(self._on_add_rtsp)
         self.btn_add.clicked.connect(self._on_add_to_active)
         self.btn_remove.clicked.connect(self._on_remove_from_active)
@@ -262,7 +271,8 @@ class CameraManagerDialog(QtWidgets.QDialog):
         self.lbl_scan_status.setText("Scanning...")
         self._detected_list.clear()
 
-        self._scan_thread = _ScanThread()
+        extra = ",".join(self._ndi_extra_ips) if self._ndi_extra_ips else None
+        self._scan_thread = _ScanThread(ndi_extra_ips=extra)
         self._scan_thread.finished_signal.connect(self._on_scan_done)
         self._scan_thread.start()
 
@@ -282,9 +292,11 @@ class CameraManagerDialog(QtWidgets.QDialog):
         """Run NDI-only scan with a longer timeout for thorough discovery."""
         self.btn_scan_ndi.setEnabled(False)
         self.btn_scan.setEnabled(False)
-        self.lbl_scan_status.setText("Scanning NDI sources...")
+        extra = ",".join(self._ndi_extra_ips) if self._ndi_extra_ips else None
+        ip_hint = f" (+ IPs: {extra})" if extra else ""
+        self.lbl_scan_status.setText(f"Scanning NDI sources{ip_hint}...")
 
-        self._ndi_scan_thread = _NDIScanThread()
+        self._ndi_scan_thread = _NDIScanThread(extra_ips=extra)
         self._ndi_scan_thread.finished_signal.connect(self._on_ndi_scan_done)
         self._ndi_scan_thread.start()
 
@@ -317,6 +329,56 @@ class CameraManagerDialog(QtWidgets.QDialog):
             )
         self.btn_scan.setEnabled(True)
         self.btn_scan_ndi.setEnabled(True)
+
+    def _on_add_ndi_ip(self) -> None:
+        """Prompt for an IP address and scan it for NDI sources."""
+        ip, ok = QtWidgets.QInputDialog.getText(
+            self, "Add NDI Source by IP",
+            "Enter the IP address (or IP:port) of the NDI sender:\n"
+            "(e.g. 192.168.1.50 or 10.0.0.22:5961)",
+        )
+        if not ok or not ip.strip():
+            return
+        ip = ip.strip()
+
+        # Save to the extra-IPs list for subsequent scans
+        base_ip = ip.split(":")[0]
+        if base_ip not in self._ndi_extra_ips:
+            self._ndi_extra_ips.append(base_ip)
+
+        # Run a targeted NDI scan with this IP
+        self.btn_scan_ndi.setEnabled(False)
+        self.btn_scan.setEnabled(False)
+        self.lbl_scan_status.setText(f"Scanning NDI at {ip}...")
+
+        self._ndi_scan_thread = _NDIScanThread(extra_ips=ip)
+        self._ndi_scan_thread.finished_signal.connect(self._on_ndi_ip_scan_done)
+        self._ndi_scan_thread.start()
+
+    def _on_ndi_ip_scan_done(self, results: list) -> None:
+        """Handle results from an IP-targeted NDI scan."""
+        # Append new results (don't clear existing detections)
+        for info in results:
+            # Skip if already in detected list
+            existing = set()
+            for i in range(self._detected_list.count()):
+                item = self._detected_list.item(i)
+                if hasattr(item, "info"):
+                    existing.add(item.info.source)
+            if info.source not in existing:
+                self._detected_list.addItem(_CameraItem(info))
+                self._discovered.append(info)
+
+        if results:
+            self.lbl_scan_status.setText(
+                f"Found {len(results)} NDI source(s) at specified IP"
+            )
+        else:
+            self.lbl_scan_status.setText(
+                "No NDI sources found at that IP (check sender is running)"
+            )
+        self.btn_scan.setEnabled(True)
+        self.btn_scan_ndi.setEnabled(ndi_runtime.is_available())
 
     def _on_add_rtsp(self) -> None:
         url, ok = QtWidgets.QInputDialog.getText(
@@ -380,7 +442,8 @@ class CameraManagerDialog(QtWidgets.QDialog):
         self._preview_source_label.setText(f"Previewing: {info.name}  [{info.kind}]")
         self._preview_label.setText("Connecting...")
 
-        self._preview_thread = _PreviewThread(info)
+        extra = ",".join(self._ndi_extra_ips) if self._ndi_extra_ips else None
+        self._preview_thread = _PreviewThread(info, ndi_extra_ips=extra)
         self._preview_thread.frame_ready.connect(self._on_preview_frame)
         self._preview_thread.error_signal.connect(self._on_preview_error)
         self._preview_thread.start()
@@ -463,8 +526,15 @@ class CameraManagerDialog(QtWidgets.QDialog):
 class _ScanThread(QtCore.QThread):
     finished_signal = QtCore.pyqtSignal(list)
 
+    def __init__(self, ndi_extra_ips: Optional[str] = None, parent=None):
+        super().__init__(parent)
+        self._ndi_extra_ips = ndi_extra_ips
+
     def run(self) -> None:
-        results = discover_all(max_usb=8, ndi_timeout_ms=6000)
+        results = discover_all(
+            max_usb=8, ndi_timeout_ms=6000,
+            ndi_extra_ips=self._ndi_extra_ips,
+        )
         self.finished_signal.emit(results)
 
 
@@ -472,8 +542,12 @@ class _NDIScanThread(QtCore.QThread):
     """NDI-only scan with a longer timeout for thorough network discovery."""
     finished_signal = QtCore.pyqtSignal(list)
 
+    def __init__(self, extra_ips: Optional[str] = None, parent=None):
+        super().__init__(parent)
+        self._extra_ips = extra_ips
+
     def run(self) -> None:
-        results = detect_ndi_sources(timeout_ms=8000)
+        results = detect_ndi_sources(timeout_ms=8000, extra_ips=self._extra_ips)
         self.finished_signal.emit(results)
 
 
@@ -491,9 +565,10 @@ class _PreviewThread(QtCore.QThread):
     frame_ready = QtCore.pyqtSignal(QtGui.QImage)
     error_signal = QtCore.pyqtSignal(str)
 
-    def __init__(self, info: CameraInfo, parent=None):
+    def __init__(self, info: CameraInfo, ndi_extra_ips: Optional[str] = None, parent=None):
         super().__init__(parent)
         self._info = info
+        self._ndi_extra_ips = ndi_extra_ips
         self._running = False
 
     def stop(self) -> None:
@@ -549,7 +624,11 @@ class _PreviewThread(QtCore.QThread):
         if ndi_name.lower().startswith("ndi://"):
             ndi_name = ndi_name[6:]
 
-        sources = ndi_runtime.find_sources(timeout_ms=4000)
+        # Use URL/IP stored in resolution field if available, or extra_ips
+        extra = self._ndi_extra_ips
+        sources = ndi_runtime.find_sources(
+            timeout_ms=4000, extra_ips=extra
+        )
         selected = None
         for src in sources:
             name = src.p_ndi_name.decode("utf-8", errors="replace") if src.p_ndi_name else ""

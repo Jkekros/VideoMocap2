@@ -11,6 +11,7 @@ and returns a dict of *{camera_id: frame}* each tick.
 from __future__ import annotations
 
 import logging
+import platform
 import threading
 import time
 from dataclasses import dataclass, field
@@ -22,6 +23,8 @@ import numpy as np
 from .ndi_capture import NDIStream
 
 logger = logging.getLogger(__name__)
+
+_IS_WINDOWS = platform.system() == "Windows"
 
 
 # ---------------------------------------------------------------------------
@@ -46,11 +49,39 @@ class CameraStream:
     _thread: Optional[threading.Thread] = field(default=None, repr=False)
 
     # ------------------------------------------------------------------
-    def open(self) -> bool:
-        """Open the video source and apply resolution / fps settings."""
-        self._cap = cv2.VideoCapture(self.source)
-        if not self._cap.isOpened():
-            logger.error("Camera %s: failed to open source %s", self.cam_id, self.source)
+    def open(self, retries: int = 3, retry_delay: float = 0.5) -> bool:
+        """
+        Open the video source and apply resolution / fps settings.
+
+        On Windows, uses DirectShow (CAP_DSHOW) for integer sources
+        (USB webcams) — the default MSMF backend is unreliable.
+        Retries a few times if the camera is temporarily busy
+        (e.g. just released by another capture).
+        """
+        for attempt in range(1, retries + 1):
+            if isinstance(self.source, int) and _IS_WINDOWS:
+                self._cap = cv2.VideoCapture(self.source, cv2.CAP_DSHOW)
+            else:
+                self._cap = cv2.VideoCapture(self.source)
+
+            if self._cap.isOpened():
+                break
+
+            logger.warning(
+                "Camera %s: open attempt %d/%d failed for source %s",
+                self.cam_id, attempt, retries, self.source,
+            )
+            if self._cap is not None:
+                self._cap.release()
+                self._cap = None
+            if attempt < retries:
+                time.sleep(retry_delay)
+
+        if self._cap is None or not self._cap.isOpened():
+            logger.error(
+                "Camera %s: could not open source %s after %d attempts",
+                self.cam_id, self.source, retries,
+            )
             return False
 
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
@@ -70,6 +101,7 @@ class CameraStream:
         """Begin background capture thread."""
         if self._cap is None or not self._cap.isOpened():
             if not self.open():
+                logger.error("Camera %s: cannot start — open failed.", self.cam_id)
                 return
         self._running = True
         self._thread = threading.Thread(target=self._capture_loop, daemon=True)

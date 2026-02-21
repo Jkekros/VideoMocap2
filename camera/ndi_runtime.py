@@ -395,6 +395,35 @@ class NDIReceiver:
         return True
 
     # ------------------------------------------------------------------ #
+    def connect_by_url(self, ip: str, name: str = "") -> bool:
+        """
+        Connect to an NDI source by its IP address (and optional port).
+
+        This constructs an ``NDIlib_source_t`` with *p_url_address* set
+        to the given IP so that the receiver connects directly without
+        relying on mDNS discovery.
+
+        Parameters
+        ----------
+        ip : str
+            IP address (or ``ip:port``) of the NDI sender.
+        name : str
+            Display name for the source. If empty, uses the IP.
+        """
+        if self._dll is None:
+            return False
+
+        ndi_name = (name or ip).encode("utf-8")
+        # NDI URL format: "<ip>:<port>" — default NDI port is 5960
+        url = ip.encode("utf-8")
+
+        source = NDIlib_source_t(
+            p_ndi_name=ndi_name,
+            p_url_address=url,
+        )
+        return self.connect(source)
+
+    # ------------------------------------------------------------------ #
     def capture_video(
         self, timeout_ms: int = 100
     ) -> Optional[NDIlib_video_frame_v2_t]:

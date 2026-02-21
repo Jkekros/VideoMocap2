@@ -37,10 +37,15 @@ class CameraWidget(QtWidgets.QLabel):
         self.cam_id = cam_id
         self.setMinimumSize(640, 480)
         self.setAlignment(QtCore.Qt.AlignCenter)
-        self.setStyleSheet("background-color: #1e1e1e;")
+        self.setStyleSheet("background-color: #1e1e1e; color: #555; font-size: 14px;")
+        self.setText(f"Camera {cam_id} — waiting for frames...")
         self._skeleton: Optional[Skeleton] = None
+        self._has_frame = False
 
     def update_frame(self, frame: np.ndarray, skeleton: Optional[Skeleton] = None) -> None:
+        if not self._has_frame:
+            self._has_frame = True
+            self.setStyleSheet("background-color: #1e1e1e;")
         self._skeleton = skeleton
         display = frame.copy()
 

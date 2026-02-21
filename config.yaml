@@ -1,6 +1,6 @@
 cameras:
   sources:
-  - 1
+  - ndi://MOTEUR-2 (OBS Moteur 2)
   width: 1280
   height: 720
   fps: 30

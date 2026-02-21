@@ -38,6 +38,7 @@ class NDIStream:
     cam_id: int = 0
     width: int = 1280
     height: int = 720
+    extra_ips: str = ""        # comma-separated IPs for targeted discovery
 
     # internal state
     _frame: Optional[np.ndarray] = field(default=None, repr=False)
@@ -60,8 +61,11 @@ class NDIStream:
             return
 
         # Find sources
-        logger.info("NDI: searching for sources...")
-        sources = ndi_runtime.find_sources(timeout_ms=5000)
+        logger.info("NDI: searching for sources (extra_ips=%s)...", self.extra_ips or None)
+        sources = ndi_runtime.find_sources(
+            timeout_ms=5000,
+            extra_ips=self.extra_ips or None,
+        )
 
         if not sources:
             logger.warning("NDI: no sources found on the network.")

@@ -88,9 +88,12 @@ def main() -> None:
         # Camera source changes → rebuild pipeline
         def _on_cameras_changed(new_sources):
             nonlocal pipeline
+            import time as _time
             was_running = pipeline._running
             if was_running:
                 _stop(pipeline, ui_window)
+            # Brief pause to let cameras fully release (Windows DirectShow)
+            _time.sleep(0.3)
             config["cameras"]["sources"] = new_sources
             pipeline = Pipeline(config=config, ui_window=ui_window)
             # Re-wire buttons to new pipeline
