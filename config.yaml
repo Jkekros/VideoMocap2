@@ -1,9 +1,12 @@
 cameras:
   sources:
-  - ndi://MOTEUR-2 (OBS Moteur 2)
-  width: 1280
-  height: 720
-  fps: 30
+  - C:/Users/Karukera/VideoMocap2/recordings/20260223_204515_cam0.mp4
+  - C:/Users/Karukera/VideoMocap2/recordings/20260223_204515_cam1.mp4
+  - C:/Users/Karukera/VideoMocap2/recordings/20260223_204515_cam2.mp4
+  width: 1920
+  height: 1080
+  fps: 50
+  max_fps: 60
   calibration_file: null
 gloves:
   enabled: false
@@ -14,7 +17,7 @@ mocap:
   keypoint_engine: mediapipe
   triangulation:
     min_cameras: 2
-    reproj_threshold: 10
+    reproj_threshold: 10.0
 unreal:
   enabled: true
   host: 127.0.0.1

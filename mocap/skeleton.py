@@ -40,13 +40,15 @@ JOINT_NAMES_SMPL: List[str] = [
     "right_wrist",       # 21
     "left_hand",         # 22
     "right_hand",        # 23
+    "chest",             # 24
 ]
 
 # Bone connections for drawing (parent, child) index pairs
 SMPL_BONES: List[tuple[int, int]] = [
     (0, 1), (0, 2), (0, 3),
     (1, 4), (2, 5), (3, 6),
-    (4, 7), (5, 8), (6, 9),
+    (4, 7), (5, 8), (6, 24),    # spine2 → chest
+    (24, 9),                     # chest → spine3
     (7, 10), (8, 11), (9, 12),
     (12, 13), (12, 14), (12, 15),
     (13, 16), (14, 17),
@@ -85,16 +87,30 @@ class Skeleton:
     person_id: int = 0
     timestamp: float = 0.0
 
+    # Cached arrays (built lazily, invalidated if joints change)
+    _cached_positions: Optional[np.ndarray] = field(default=None, repr=False)
+    _cached_confidences: Optional[np.ndarray] = field(default=None, repr=False)
+
+    def _invalidate_cache(self) -> None:
+        object.__setattr__(self, '_cached_positions', None)
+        object.__setattr__(self, '_cached_confidences', None)
+
     # convenience -------------------------------------------------------
     @property
     def positions(self) -> np.ndarray:
         """(N, 3) array of joint positions."""
-        return np.array([j.position for j in self.joints])
+        if self._cached_positions is None:
+            arr = np.array([j.position for j in self.joints])
+            object.__setattr__(self, '_cached_positions', arr)
+        return self._cached_positions  # type: ignore[return-value]
 
     @property
     def confidences(self) -> np.ndarray:
         """(N,) array of joint confidences."""
-        return np.array([j.confidence for j in self.joints])
+        if self._cached_confidences is None:
+            arr = np.array([j.confidence for j in self.joints])
+            object.__setattr__(self, '_cached_confidences', arr)
+        return self._cached_confidences  # type: ignore[return-value]
 
     @property
     def rotations(self) -> Optional[np.ndarray]:

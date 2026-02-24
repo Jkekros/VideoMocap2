@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 
 from .ndi_capture import NDIStream
+from .video_file import VideoFileStream, is_video_file
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +200,8 @@ class CameraManager:
         height: int = 720,
         fps: int = 30,
     ) -> None:
-        self.streams: Dict[int, Any] = {}  # CameraStream or NDIStream
+        self.streams: Dict[int, Any] = {}  # CameraStream, NDIStream, or VideoFileStream
+        self._has_video_files = False
         for idx, src in enumerate(sources):
             if isinstance(src, str) and src.lower().startswith("ndi://"):
                 # NDI source — format: "ndi://SourceName" or "ndi://" for auto
@@ -208,6 +210,13 @@ class CameraManager:
                     source_name=ndi_name, cam_id=idx,
                     width=width, height=height,
                 )
+            elif isinstance(src, str) and is_video_file(src):
+                # Video file source
+                self.streams[idx] = VideoFileStream(
+                    source=src, cam_id=idx,
+                    width=width, height=height,
+                )
+                self._has_video_files = True
             else:
                 self.streams[idx] = CameraStream(
                     source=src, cam_id=idx,
@@ -247,6 +256,59 @@ class CameraManager:
     def get_stats(self) -> Dict[int, Dict[str, Any]]:
         """Return monitoring stats for all streams: ``{cam_id: stats_dict}``."""
         return {cam_id: stream.stats for cam_id, stream in self.streams.items()}
+
+    @property
+    def has_video_files(self) -> bool:
+        """True if at least one source is a video file."""
+        return self._has_video_files
+
+    def get_video_streams(self) -> Dict[int, "VideoFileStream"]:
+        """Return only the video-file streams."""
+        return {
+            cid: s for cid, s in self.streams.items()
+            if isinstance(s, VideoFileStream)
+        }
+
+    # ------------------------------------------------------------------
+    #  Video player bulk controls (affect all video-file streams)
+    # ------------------------------------------------------------------
+    def video_set_paused(self, paused: bool) -> None:
+        for s in self.streams.values():
+            if isinstance(s, VideoFileStream):
+                s.set_paused(paused)
+
+    def video_toggle_pause(self) -> None:
+        for s in self.streams.values():
+            if isinstance(s, VideoFileStream):
+                s.toggle_pause()
+
+    def video_seek(self, ratio: float) -> None:
+        for s in self.streams.values():
+            if isinstance(s, VideoFileStream):
+                s.seek(ratio)
+
+    def video_set_speed(self, speed: float) -> None:
+        for s in self.streams.values():
+            if isinstance(s, VideoFileStream):
+                s.set_speed(speed)
+
+    def video_set_loop(self, loop: bool) -> None:
+        for s in self.streams.values():
+            if isinstance(s, VideoFileStream):
+                s.set_loop(loop)
+
+    def video_position(self) -> tuple:
+        """Return (position_sec, duration_sec, ratio) from the first video stream."""
+        for s in self.streams.values():
+            if isinstance(s, VideoFileStream):
+                return s.position_sec, s.duration_sec, s.position_ratio
+        return 0.0, 0.0, 0.0
+
+    def video_is_paused(self) -> bool:
+        for s in self.streams.values():
+            if isinstance(s, VideoFileStream):
+                return s.paused
+        return False
 
     # ------------------------------------------------------------------
     @property

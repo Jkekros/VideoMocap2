@@ -112,8 +112,8 @@ class MediaPipeDetector(BaseDetector):
         detections: List[Detection2D] = []
 
         for person_id, landmarks in enumerate(result.pose_landmarks):
-            kpts = np.zeros((24, 2), dtype=np.float32)
-            confs = np.zeros(24, dtype=np.float32)
+            kpts = np.zeros((25, 2), dtype=np.float32)
+            confs = np.zeros(25, dtype=np.float32)
 
             for mp_idx, smpl_idx in self._MP_TO_SMPL.items():
                 if mp_idx < len(landmarks):
@@ -125,6 +125,50 @@ class MediaPipeDetector(BaseDetector):
             if confs[1] > 0 and confs[2] > 0:
                 kpts[0] = (kpts[1] + kpts[2]) / 2
                 confs[0] = min(confs[1], confs[2])
+
+            # Synthesize missing spine / torso joints from detected landmarks
+            if confs[16] > 0 and confs[17] > 0:  # both shoulders detected
+                shoulder_mid = (kpts[16] + kpts[17]) / 2
+                if confs[0] > 0:  # pelvis available
+                    # spine1 (3) ≈ 20% from pelvis toward shoulder mid
+                    kpts[3] = kpts[0] + 0.2 * (shoulder_mid - kpts[0])
+                    confs[3] = min(confs[16], confs[17], confs[0]) * 0.8
+
+                    # spine2 (6) ≈ 40% from pelvis toward shoulder mid
+                    kpts[6] = kpts[0] + 0.4 * (shoulder_mid - kpts[0])
+                    confs[6] = min(confs[16], confs[17], confs[0]) * 0.8
+
+                    # chest (24) ≈ 55% from pelvis toward shoulder mid
+                    kpts[24] = kpts[0] + 0.55 * (shoulder_mid - kpts[0])
+                    confs[24] = min(confs[16], confs[17], confs[0]) * 0.8
+
+                    # spine3 (9) ≈ 70% from pelvis toward shoulder mid
+                    kpts[9] = kpts[0] + 0.7 * (shoulder_mid - kpts[0])
+                    confs[9] = min(confs[16], confs[17], confs[0]) * 0.8
+
+                    # neck (12) ≈ 85% from pelvis toward shoulder mid
+                    kpts[12] = kpts[0] + 0.85 * (shoulder_mid - kpts[0])
+                    confs[12] = min(confs[16], confs[17], confs[0]) * 0.7
+
+                # left_collar (13) = midpoint of neck and left_shoulder
+                if confs[12] > 0 and confs[16] > 0:
+                    kpts[13] = (kpts[12] + kpts[16]) / 2
+                    confs[13] = min(confs[12], confs[16]) * 0.8
+
+                # right_collar (14) = midpoint of neck and right_shoulder
+                if confs[12] > 0 and confs[17] > 0:
+                    kpts[14] = (kpts[12] + kpts[17]) / 2
+                    confs[14] = min(confs[12], confs[17]) * 0.8
+
+            # left_hand (22) ≈ slight extension past left_wrist from elbow
+            if confs[18] > 0 and confs[20] > 0:
+                kpts[22] = kpts[20] + 0.15 * (kpts[20] - kpts[18])
+                confs[22] = min(confs[18], confs[20]) * 0.7
+
+            # right_hand (23) ≈ slight extension past right_wrist from elbow
+            if confs[19] > 0 and confs[21] > 0:
+                kpts[23] = kpts[21] + 0.15 * (kpts[21] - kpts[19])
+                confs[23] = min(confs[19], confs[21]) * 0.7
 
             detections.append(Detection2D(
                 keypoints=kpts, confidences=confs, person_id=person_id,

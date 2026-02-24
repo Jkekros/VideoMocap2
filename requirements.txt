@@ -5,6 +5,7 @@ mediapipe>=0.10.0
 
 # UI
 PyQt5>=5.15.0
+PyOpenGL>=3.1.6
 
 # Utilities
 PyYAML>=6.0

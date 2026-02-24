@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
 
+import cv2
 import numpy as np
 
 from camera.calibration import CalibrationData
@@ -62,6 +64,15 @@ class MocapProcessor:
         self._detector_engine = detector_engine
         self._detectors: Dict[int, Any] = {}
 
+        # Downscale for detection (saves CPU; pose quality barely affected)
+        self._detect_width: int = 640
+
+        # Thread pool for parallel per-camera detection
+        self._pool: Optional[ThreadPoolExecutor] = None
+
+        # Last per-camera 2D detections (for overlay drawing)
+        self.last_detections_2d: Dict[int, List[Detection2D]] = {}
+
     # ------------------------------------------------------------------
     #  Internal helpers
     # ------------------------------------------------------------------
@@ -69,6 +80,25 @@ class MocapProcessor:
         if cam_id not in self._detectors:
             self._detectors[cam_id] = create_detector(self._detector_engine)
         return self._detectors[cam_id]
+
+    def _detect_one(self, cam_id: int, frame: np.ndarray) -> tuple[int, List[Detection2D]]:
+        """Run detection on a single camera frame (may run in thread pool)."""
+        detector = self._get_detector(cam_id)
+        h, w = frame.shape[:2]
+
+        # Downscale for faster inference
+        if w > self._detect_width:
+            scale = self._detect_width / w
+            small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+            dets = detector.detect(small)
+            # Scale keypoints back to original resolution
+            inv_scale = 1.0 / scale
+            for det in dets:
+                det.keypoints *= inv_scale
+        else:
+            dets = detector.detect(frame)
+
+        return cam_id, dets
 
     # ------------------------------------------------------------------
     #  Main entry — call once per synchronised frame set
@@ -90,12 +120,31 @@ class MocapProcessor:
         """
         timestamp = time.time()
 
-        # ---- Step 1: 2-D detection per camera ----
+        # ---- Step 1: 2-D detection per camera (parallel if >1 cam) ----
         detections: Dict[int, List[Detection2D]] = {}
-        for cam_id, frame in frames.items():
-            detector = self._get_detector(cam_id)
-            dets = detector.detect(frame)
-            detections[cam_id] = dets
+        cam_ids = list(frames.keys())
+
+        if len(cam_ids) == 1:
+            # Single camera — no threading overhead
+            cid, dets = self._detect_one(cam_ids[0], frames[cam_ids[0]])
+            detections[cid] = dets
+        else:
+            # Multiple cameras — run detections in parallel
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(
+                    max_workers=min(len(cam_ids), 4),
+                    thread_name_prefix="mocap_det",
+                )
+            futures = {
+                self._pool.submit(self._detect_one, cid, frames[cid]): cid
+                for cid in cam_ids
+            }
+            for fut in futures:
+                cid, dets = fut.result()
+                detections[cid] = dets
+
+        # Store for UI access (per-camera 2D skeleton overlays)
+        self.last_detections_2d = detections
 
         # ---- Step 2: triangulation or single-camera path ----
         skeletons: List[Skeleton] = []
