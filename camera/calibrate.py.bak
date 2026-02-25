@@ -1,0 +1,584 @@
+"""
+camera.calibrate
+================
+Multi-camera calibration using an **ArUco calibration cube**.
+
+Each face of the cube carries a unique ArUco marker (IDs 0-5, DICT_4X4_50).
+Because the marker 3-D corners are known in a shared coordinate frame the
+cube can be seen from *any* angle — no need to keep it perfectly flat.
+
+Protocol
+--------
+1. **Intrinsic pass** — show the cube to each camera from many angles so
+   that at least one face is visible per frame.  15-25 frames per camera.
+2. **Extrinsic pass** — place the cube so ALL cameras can see at least one
+   face simultaneously.  5-15 synchronised captures.
+3. ``solvePnP`` + ``stereoCalibrate`` produce intrinsics and extrinsics.
+4. Output is saved as ``calibration.npz``.
+
+Cube geometry
+-------------
+The cube is axis-aligned with its centre at the origin.  If the cube edge
+length is *L*, the six faces sit at ±L/2 along each axis.  Each face has
+one ArUco marker whose 4 corners are inset slightly from the edges.
+
+Face→ID mapping (looking from outside the cube):
+
+    ID 0 — Front  (+Z)
+    ID 1 — Back   (−Z)
+    ID 2 — Left   (−X)
+    ID 3 — Right  (+X)
+    ID 4 — Top    (+Y)
+    ID 5 — Bottom (−Y)
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from .calibration import CalibrationData, CameraCalibration
+
+logger = logging.getLogger(__name__)
+
+# ---- ArUco dictionary ---------------------------------------------------
+ARUCO_DICT = cv2.aruco.DICT_4X4_50
+NUM_CUBE_FACES = 6          # marker IDs 0..5
+VALID_IDS = set(range(NUM_CUBE_FACES))
+
+# ---- defaults -----------------------------------------------------------
+DEFAULT_CUBE_SIZE = 0.10     # 10 cm edge length (metres)
+DEFAULT_MARKER_MARGIN = 0.10 # marker inset as fraction of face edge (10 %)
+
+MIN_INTRINSIC_FRAMES = 10
+DESIRED_INTRINSIC_FRAMES = 20
+MIN_EXTRINSIC_FRAMES = 5
+DESIRED_EXTRINSIC_FRAMES = 15
+
+
+# =========================================================================
+#  Cube 3-D geometry
+# =========================================================================
+
+def cube_marker_corners_3d(
+    cube_size: float = DEFAULT_CUBE_SIZE,
+    margin_frac: float = DEFAULT_MARKER_MARGIN,
+) -> Dict[int, np.ndarray]:
+    """
+    Return the 4 outer corners of each ArUco marker on the cube in a
+    shared world frame.
+
+    Returns ``{marker_id: (4, 3) float32}``  — corners in the standard
+    ArUco order (top-left, top-right, bottom-right, bottom-left) when
+    viewing the face from outside.
+    """
+    h = cube_size / 2.0
+    m = cube_size * margin_frac          # inset from face edge to marker edge
+    a = h - m                            # half-marker span
+    corners: Dict[int, np.ndarray] = {}
+
+    # ID 0 — Front (+Z face)
+    corners[0] = np.array([
+        [-a,  a, h],
+        [ a,  a, h],
+        [ a, -a, h],
+        [-a, -a, h],
+    ], dtype=np.float32)
+
+    # ID 1 — Back (−Z face, viewed from −Z looking +Z)
+    corners[1] = np.array([
+        [ a,  a, -h],
+        [-a,  a, -h],
+        [-a, -a, -h],
+        [ a, -a, -h],
+    ], dtype=np.float32)
+
+    # ID 2 — Left (−X face, viewed from −X looking +X)
+    corners[2] = np.array([
+        [-h,  a, -a],
+        [-h,  a,  a],
+        [-h, -a,  a],
+        [-h, -a, -a],
+    ], dtype=np.float32)
+
+    # ID 3 — Right (+X face, viewed from +X looking −X)
+    corners[3] = np.array([
+        [h,  a,  a],
+        [h,  a, -a],
+        [h, -a, -a],
+        [h, -a,  a],
+    ], dtype=np.float32)
+
+    # ID 4 — Top (+Y face, viewed from +Y looking −Y)
+    corners[4] = np.array([
+        [-a, h, -a],
+        [ a, h, -a],
+        [ a, h,  a],
+        [-a, h,  a],
+    ], dtype=np.float32)
+
+    # ID 5 — Bottom (−Y face, viewed from −Y looking +Y)
+    corners[5] = np.array([
+        [-a, -h,  a],
+        [ a, -h,  a],
+        [ a, -h, -a],
+        [-a, -h, -a],
+    ], dtype=np.float32)
+
+    return corners
+
+
+# Pre-compute once for the default cube
+_DEFAULT_CORNERS_3D = cube_marker_corners_3d()
+
+
+# =========================================================================
+#  Detection helpers
+# =========================================================================
+
+def _get_detector():
+    """Return a reusable ArUco detector + dictionary pair."""
+    aruco_dict = cv2.aruco.getPredefinedDictionary(ARUCO_DICT)
+    params = cv2.aruco.DetectorParameters()
+    # Boost detection reliability
+    params.adaptiveThreshWinSizeMin = 3
+    params.adaptiveThreshWinSizeMax = 23
+    params.adaptiveThreshWinSizeStep = 10
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    detector = cv2.aruco.ArucoDetector(aruco_dict, params)
+    return detector
+
+
+# Module-level singleton
+_DETECTOR = None
+
+def _detector():
+    global _DETECTOR
+    if _DETECTOR is None:
+        _DETECTOR = _get_detector()
+    return _DETECTOR
+
+
+def detect_cube_markers(
+    image: np.ndarray,
+) -> Optional[Dict[int, np.ndarray]]:
+    """
+    Detect ArUco markers belonging to the calibration cube.
+
+    Returns ``{marker_id: (4, 2) float32 corner pixels}`` for every face
+    marker found, or ``None`` if no cube markers are detected.
+    """
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    det = _detector()
+    corners_list, ids, _rejected = det.detectMarkers(gray)
+
+    if ids is None or len(ids) == 0:
+        return None
+
+    result: Dict[int, np.ndarray] = {}
+    for i, mid in enumerate(ids.flatten()):
+        if int(mid) in VALID_IDS:
+            result[int(mid)] = corners_list[i].reshape(4, 2).astype(np.float32)
+
+    return result if result else None
+
+
+def draw_cube_markers(
+    image: np.ndarray,
+    detections: Dict[int, np.ndarray],
+    found: bool = True,
+) -> np.ndarray:
+    """Draw detected cube markers on a copy of *image*."""
+    vis = image.copy()
+    color_ok = (0, 255, 100)
+    color_id = (255, 200, 60)
+
+    for mid, corners in detections.items():
+        pts = corners.astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(vis, [pts], True, color_ok, 2, cv2.LINE_AA)
+        cx, cy = corners.mean(axis=0).astype(int)
+        cv2.putText(vis, f"ID {mid}", (cx - 14, cy - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, color_id, 2, cv2.LINE_AA)
+    return vis
+
+
+# =========================================================================
+#  Build obj/img point arrays from detections
+# =========================================================================
+
+def _gather_points(
+    detections: Dict[int, np.ndarray],
+    cube_corners_3d: Dict[int, np.ndarray],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    From a single image's marker detections, return matched
+    ``(obj_points (N,3), img_points (N,2))`` arrays.
+    """
+    obj, img = [], []
+    for mid, px in detections.items():
+        if mid in cube_corners_3d:
+            obj.append(cube_corners_3d[mid])      # (4,3)
+            img.append(px)                          # (4,2)
+    if not obj:
+        return np.empty((0, 3), np.float32), np.empty((0, 2), np.float32)
+    return (
+        np.vstack(obj).astype(np.float32),
+        np.vstack(img).astype(np.float32),
+    )
+
+
+# =========================================================================
+#  Per-camera intrinsic calibration
+# =========================================================================
+
+@dataclass
+class IntrinsicResult:
+    """Result of a single camera's intrinsic calibration."""
+    cam_id: int
+    K: np.ndarray         # 3×3
+    dist: np.ndarray      # (5,)
+    rms: float
+    num_frames: int
+    image_size: Tuple[int, int]  # (w, h)
+
+
+def calibrate_intrinsics(
+    cam_id: int,
+    images: List[np.ndarray],
+    cube_size: float = DEFAULT_CUBE_SIZE,
+    margin_frac: float = DEFAULT_MARKER_MARGIN,
+) -> Optional[IntrinsicResult]:
+    """
+    Compute intrinsic matrix for one camera from images of the ArUco cube.
+
+    Each image should have at least one cube face visible.
+    """
+    c3d = cube_marker_corners_3d(cube_size, margin_frac)
+    all_obj: List[np.ndarray] = []
+    all_img: List[np.ndarray] = []
+
+    for img in images:
+        det = detect_cube_markers(img)
+        if det is None:
+            continue
+        obj, imgp = _gather_points(det, c3d)
+        if len(obj) >= 4:  # at least 1 face (4 corners)
+            all_obj.append(obj)
+            all_img.append(imgp.reshape(-1, 1, 2))
+
+    if len(all_obj) < MIN_INTRINSIC_FRAMES:
+        logger.warning(
+            "Camera %d: only %d valid frames (need %d) — skipping",
+            cam_id, len(all_obj), MIN_INTRINSIC_FRAMES,
+        )
+        return None
+
+    h, w = images[0].shape[:2]
+    rms, K, dist, _rvecs, _tvecs = cv2.calibrateCamera(
+        all_obj, all_img, (w, h), None, None,
+    )
+    logger.info(
+        "Camera %d intrinsic calibration: RMS=%.4f, %d frames",
+        cam_id, rms, len(all_obj),
+    )
+    return IntrinsicResult(
+        cam_id=cam_id, K=K, dist=dist.flatten(),
+        rms=rms, num_frames=len(all_obj), image_size=(w, h),
+    )
+
+
+# =========================================================================
+#  Stereo / multi-camera extrinsic calibration
+# =========================================================================
+
+@dataclass
+class ExtrinsicResult:
+    """Extrinsic calibration for all cameras relative to camera 0."""
+    cameras: Dict[int, CameraCalibration] = field(default_factory=dict)
+    rms_per_pair: Dict[Tuple[int, int], float] = field(default_factory=dict)
+
+
+def calibrate_extrinsics(
+    intrinsics: Dict[int, IntrinsicResult],
+    sync_frames: List[Dict[int, np.ndarray]],
+    cube_size: float = DEFAULT_CUBE_SIZE,
+    margin_frac: float = DEFAULT_MARKER_MARGIN,
+) -> Optional[ExtrinsicResult]:
+    """
+    Compute extrinsic poses for all cameras using synchronised
+    cube images.
+
+    Camera 0 (first in *intrinsics*) is world origin.
+    """
+    cam_ids = sorted(intrinsics.keys())
+    if len(cam_ids) < 2:
+        logger.error("Need at least 2 cameras for extrinsic calibration")
+        return None
+
+    c3d = cube_marker_corners_3d(cube_size, margin_frac)
+    ref_id = cam_ids[0]
+    result = ExtrinsicResult()
+
+    # Reference camera at origin
+    ref_intr = intrinsics[ref_id]
+    result.cameras[ref_id] = CameraCalibration(
+        cam_id=ref_id, K=ref_intr.K, dist=ref_intr.dist,
+        R=np.eye(3), T=np.zeros(3),
+    )
+
+    for cid in cam_ids:
+        if cid == ref_id:
+            continue
+
+        # Collect frames where BOTH cameras see at least one cube face
+        obj_list: List[np.ndarray] = []
+        pts_ref: List[np.ndarray] = []
+        pts_cid: List[np.ndarray] = []
+
+        for sync_set in sync_frames:
+            if ref_id not in sync_set or cid not in sync_set:
+                continue
+            det_ref = detect_cube_markers(sync_set[ref_id])
+            det_cid = detect_cube_markers(sync_set[cid])
+            if det_ref is None or det_cid is None:
+                continue
+
+            # Only use markers visible in BOTH cameras
+            common_ids = set(det_ref.keys()) & set(det_cid.keys())
+            if not common_ids:
+                continue
+
+            obj: List[np.ndarray] = []
+            img: List[np.ndarray] = []
+            obj2: List[np.ndarray] = []
+            img2: List[np.ndarray] = []
+            for mid in sorted(common_ids):
+                if mid in c3d:
+                    obj.append(c3d[mid])
+                    img.append(det_ref[mid])
+                    obj2.append(c3d[mid])
+                    img2.append(det_cid[mid])
+
+            if len(obj) == 0:
+                continue
+
+            obj_arr = np.vstack(obj).astype(np.float32)
+            img_arr = np.vstack(img).astype(np.float32).reshape(-1, 1, 2)
+            img2_arr = np.vstack(img2).astype(np.float32).reshape(-1, 1, 2)
+
+            obj_list.append(obj_arr)
+            pts_ref.append(img_arr)
+            pts_cid.append(img2_arr)
+
+        if len(obj_list) < MIN_EXTRINSIC_FRAMES:
+            logger.warning(
+                "Cameras %d-%d: only %d common views (need %d)",
+                ref_id, cid, len(obj_list), MIN_EXTRINSIC_FRAMES,
+            )
+            return None
+
+        intr_ref = intrinsics[ref_id]
+        intr_cid = intrinsics[cid]
+        img_size = intr_ref.image_size
+
+        rms, _, _, _, _, R, T, _, _ = cv2.stereoCalibrate(
+            obj_list, pts_ref, pts_cid,
+            intr_ref.K, intr_ref.dist,
+            intr_cid.K, intr_cid.dist,
+            img_size,
+            flags=cv2.CALIB_FIX_INTRINSIC,
+        )
+
+        result.cameras[cid] = CameraCalibration(
+            cam_id=cid, K=intr_cid.K, dist=intr_cid.dist,
+            R=R, T=T.flatten(),
+        )
+        result.rms_per_pair[(ref_id, cid)] = rms
+        logger.info(
+            "Stereo pair %d-%d: RMS=%.4f (%d frames)",
+            ref_id, cid, rms, len(obj_list),
+        )
+
+    return result
+
+
+# =========================================================================
+#  Full calibration pipeline
+# =========================================================================
+
+def run_full_calibration(
+    intrinsic_images: Dict[int, List[np.ndarray]],
+    sync_frames: List[Dict[int, np.ndarray]],
+    cube_size: float = DEFAULT_CUBE_SIZE,
+    margin_frac: float = DEFAULT_MARKER_MARGIN,
+    save_path: Optional[str] = None,
+) -> Optional[CalibrationData]:
+    """
+    Run complete intrinsic + extrinsic calibration using the ArUco cube.
+
+    Parameters
+    ----------
+    intrinsic_images : {cam_id: [images]}
+        Per-camera images of the cube for intrinsic calibration.
+    sync_frames : [{cam_id: image}]
+        Synchronised multi-camera frames for extrinsic calibration.
+    cube_size : float
+        Edge length of the cube in metres.
+    margin_frac : float
+        Marker inset as fraction of face edge.
+    save_path : str or None
+        If given, saves the result to an ``.npz`` file.
+
+    Returns ``CalibrationData`` or ``None`` on failure.
+    """
+    # ---- Step 1: intrinsics per camera ----
+    intrinsics: Dict[int, IntrinsicResult] = {}
+    for cid, imgs in sorted(intrinsic_images.items()):
+        res = calibrate_intrinsics(cid, imgs, cube_size, margin_frac)
+        if res is None:
+            logger.error("Intrinsic calibration failed for camera %d", cid)
+            return None
+        intrinsics[cid] = res
+
+    # ---- Step 2: extrinsics across cameras ----
+    ext = calibrate_extrinsics(intrinsics, sync_frames, cube_size, margin_frac)
+    if ext is None:
+        logger.error("Extrinsic calibration failed")
+        return None
+
+    # ---- Step 3: build CalibrationData ----
+    calib = CalibrationData()
+    for cid, cc in ext.cameras.items():
+        calib.add(cc)
+
+    # ---- Step 4: optional save ----
+    if save_path:
+        save_calibration(calib, save_path)
+
+    return calib
+
+
+def save_calibration(calib: CalibrationData, path: str) -> None:
+    """Save calibration to ``.npz`` file."""
+    arrays: Dict[str, np.ndarray] = {}
+    for cid, cc in sorted(calib.cameras.items()):
+        arrays[f"K_{cid}"] = cc.K
+        arrays[f"dist_{cid}"] = cc.dist
+        arrays[f"R_{cid}"] = cc.R
+        arrays[f"T_{cid}"] = cc.T
+    np.savez(path, **arrays)
+    logger.info("Calibration saved to %s (%d cameras)", path, calib.num_cameras)
+
+
+# =========================================================================
+#  Printable cube-net generator
+# =========================================================================
+
+def generate_cube_net_image(
+    cube_size_mm: float = 100.0,
+    margin_frac: float = DEFAULT_MARKER_MARGIN,
+    dpi: int = 300,
+    output_path: Optional[str] = None,
+) -> np.ndarray:
+    """
+    Generate a printable cube net (cross-shaped) with ArUco markers.
+
+    The layout is a cross::
+
+              [4 Top]
+        [2 L] [0 Front] [3 R] [1 Back]
+              [5 Bottom]
+
+    Parameters
+    ----------
+    cube_size_mm : float
+        Edge length in millimetres (for printing).
+    margin_frac : float
+        Marker inset fraction.
+    dpi : int
+        Print resolution.
+    output_path : str or None
+        If given, saves as PNG.
+
+    Returns the image as a BGR numpy array.
+    """
+    px_per_mm = dpi / 25.4
+    face_px = int(cube_size_mm * px_per_mm)
+    margin_px = int(face_px * margin_frac)
+    marker_px = face_px - 2 * margin_px
+
+    aruco_dict = cv2.aruco.getPredefinedDictionary(ARUCO_DICT)
+
+    # Canvas: 4 faces wide × 3 faces tall
+    canvas_w = face_px * 4
+    canvas_h = face_px * 3
+    canvas = np.full((canvas_h, canvas_w, 3), 255, dtype=np.uint8)
+
+    # Face positions in the cross layout (col, row) in face units
+    face_positions = {
+        4: (1, 0),   # Top
+        2: (0, 1),   # Left
+        0: (1, 1),   # Front
+        3: (2, 1),   # Right
+        1: (3, 1),   # Back
+        5: (1, 2),   # Bottom
+    }
+
+    for marker_id, (fc, fr) in face_positions.items():
+        x0 = fc * face_px
+        y0 = fr * face_px
+
+        # Face border
+        cv2.rectangle(canvas, (x0, y0), (x0 + face_px - 1, y0 + face_px - 1),
+                       (180, 180, 180), 1)
+
+        # Generate marker image
+        marker_img = cv2.aruco.generateImageMarker(aruco_dict, marker_id, marker_px)
+        marker_bgr = cv2.cvtColor(marker_img, cv2.COLOR_GRAY2BGR)
+
+        # Place marker centred in face
+        mx = x0 + margin_px
+        my = y0 + margin_px
+        canvas[my:my+marker_px, mx:mx+marker_px] = marker_bgr
+
+        # Face label
+        label = ["Front", "Back", "Left", "Right", "Top", "Bottom"][marker_id]
+        cv2.putText(canvas, f"ID{marker_id} {label}",
+                    (x0 + 4, y0 + face_px - 6),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.35 * (face_px / 300),
+                    (120, 120, 120), 1, cv2.LINE_AA)
+
+        # Fold line tabs (dashed border)
+        for edge_start, edge_end in [
+            ((x0, y0), (x0 + face_px, y0)),
+            ((x0, y0 + face_px), (x0 + face_px, y0 + face_px)),
+            ((x0, y0), (x0, y0 + face_px)),
+            ((x0 + face_px, y0), (x0 + face_px, y0 + face_px)),
+        ]:
+            _draw_dashed_line(canvas, edge_start, edge_end, (200, 200, 200), 1, 8, 6)
+
+    if output_path:
+        cv2.imwrite(output_path, canvas)
+        logger.info("Cube net saved to %s (%d DPI, %.0f mm edge)",
+                     output_path, dpi, cube_size_mm)
+
+    return canvas
+
+
+def _draw_dashed_line(img, pt1, pt2, color, thickness, dash_len, gap_len):
+    """Draw a dashed line on *img*."""
+    x1, y1 = pt1
+    x2, y2 = pt2
+    dx, dy = x2 - x1, y2 - y1
+    length = max(1, int(np.hypot(dx, dy)))
+    for i in range(0, length, dash_len + gap_len):
+        s = i / length
+        e = min((i + dash_len) / length, 1.0)
+        p1 = (int(x1 + dx * s), int(y1 + dy * s))
+        p2 = (int(x1 + dx * e), int(y1 + dy * e))
+        cv2.line(img, p1, p2, color, thickness)

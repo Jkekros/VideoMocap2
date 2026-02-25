@@ -1,8 +1,8 @@
 cameras:
   sources:
-  - C:/Users/Karukera/VideoMocap2/recordings/20260223_204515_cam0.mp4
-  - C:/Users/Karukera/VideoMocap2/recordings/20260223_204515_cam1.mp4
-  - C:/Users/Karukera/VideoMocap2/recordings/20260223_204515_cam2.mp4
+  - ndi://MOTEUR-4 (OBS Moteur 4)
+  - ndi://MOTEUR-2 (OBS Moteur 2)
+  - ndi://MOTEUR-3 (OBS Moteur 3)
   width: 1920
   height: 1080
   fps: 50

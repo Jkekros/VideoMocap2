@@ -1,0 +1,36 @@
+"filename", "language", "Python", "pip requirements", "Markdown", "YAML", "JSON", "comment", "blank", "total"
+"c:\Users\Karukera\VideoMocap2\.github\copilot-instructions.md", "Markdown", 0, 0, 12, 0, 0, 1, 1, 14
+"c:\Users\Karukera\VideoMocap2\README.md", "Markdown", 0, 0, 1, 0, 0, 0, 2, 3
+"c:\Users\Karukera\VideoMocap2\__init__.py", "Python", 1, 0, 0, 0, 0, 1, 1, 3
+"c:\Users\Karukera\VideoMocap2\camera\__init__.py", "Python", 22, 0, 0, 0, 0, 1, 2, 25
+"c:\Users\Karukera\VideoMocap2\camera\calibrate.py", "Python", 340, 0, 0, 0, 0, 154, 91, 585
+"c:\Users\Karukera\VideoMocap2\camera\calibration.py", "Python", 92, 0, 0, 0, 0, 30, 33, 155
+"c:\Users\Karukera\VideoMocap2\camera\capture.py", "Python", 216, 0, 0, 0, 0, 64, 44, 324
+"c:\Users\Karukera\VideoMocap2\camera\discovery.py", "Python", 106, 0, 0, 0, 0, 51, 29, 186
+"c:\Users\Karukera\VideoMocap2\camera\ndi_capture.py", "Python", 147, 0, 0, 0, 0, 30, 34, 211
+"c:\Users\Karukera\VideoMocap2\camera\ndi_runtime.py", "Python", 285, 0, 0, 0, 0, 108, 78, 471
+"c:\Users\Karukera\VideoMocap2\camera\recorder.py", "Python", 100, 0, 0, 0, 0, 50, 23, 173
+"c:\Users\Karukera\VideoMocap2\camera\video_file.py", "Python", 199, 0, 0, 0, 0, 45, 46, 290
+"c:\Users\Karukera\VideoMocap2\chat.json", "JSON", 0, 0, 0, 0, 210175, 0, 0, 210175
+"c:\Users\Karukera\VideoMocap2\config.yaml", "YAML", 0, 0, 0, 36, 0, 0, 1, 37
+"c:\Users\Karukera\VideoMocap2\gloves\__init__.py", "Python", 8, 0, 0, 0, 0, 5, 3, 16
+"c:\Users\Karukera\VideoMocap2\gloves\finger_joints.py", "Python", 26, 0, 0, 0, 0, 22, 14, 62
+"c:\Users\Karukera\VideoMocap2\gloves\receiver.py", "Python", 128, 0, 0, 0, 0, 60, 36, 224
+"c:\Users\Karukera\VideoMocap2\main.py", "Python", 219, 0, 0, 0, 0, 39, 51, 309
+"c:\Users\Karukera\VideoMocap2\mocap\__init__.py", "Python", 10, 0, 0, 0, 0, 1, 2, 13
+"c:\Users\Karukera\VideoMocap2\mocap\detector.py", "Python", 129, 0, 0, 0, 0, 35, 43, 207
+"c:\Users\Karukera\VideoMocap2\mocap\processor.py", "Python", 152, 0, 0, 0, 0, 69, 38, 259
+"c:\Users\Karukera\VideoMocap2\mocap\skeleton.py", "Python", 99, 0, 0, 0, 0, 29, 18, 146
+"c:\Users\Karukera\VideoMocap2\mocap\triangulate.py", "Python", 51, 0, 0, 0, 0, 47, 18, 116
+"c:\Users\Karukera\VideoMocap2\pipeline.py", "Python", 197, 0, 0, 0, 0, 59, 38, 294
+"c:\Users\Karukera\VideoMocap2\requirements.txt", "pip requirements", 0, 8, 0, 0, 0, 5, 4, 17
+"c:\Users\Karukera\VideoMocap2\ui\__init__.py", "Python", 4, 0, 0, 0, 0, 1, 2, 7
+"c:\Users\Karukera\VideoMocap2\ui\calibration_dialog.py", "Python", 532, 0, 0, 0, 0, 92, 113, 737
+"c:\Users\Karukera\VideoMocap2\ui\camera_dialog.py", "Python", 498, 0, 0, 0, 0, 104, 92, 694
+"c:\Users\Karukera\VideoMocap2\ui\main_window.py", "Python", 937, 0, 0, 0, 0, 202, 191, 1330
+"c:\Users\Karukera\VideoMocap2\ui\settings_dialog.py", "Python", 201, 0, 0, 0, 0, 38, 36, 275
+"c:\Users\Karukera\VideoMocap2\unreal\__init__.py", "Python", 7, 0, 0, 0, 0, 1, 2, 10
+"c:\Users\Karukera\VideoMocap2\unreal\coordinate_utils.py", "Python", 20, 0, 0, 0, 0, 46, 13, 79
+"c:\Users\Karukera\VideoMocap2\unreal\livelink.py", "Python", 117, 0, 0, 0, 0, 69, 26, 212
+"c:\Users\Karukera\VideoMocap2\unreal\ue_receiver_blueprint.py", "Python", 38, 0, 0, 0, 0, 37, 12, 87
+"Total", "-", 4881, 8, 13, 36, 210175, 1496, 1137, 217746

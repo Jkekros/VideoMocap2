@@ -860,6 +860,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.cameras_changed.emit(new_sources)
                 logger.info("Camera sources updated: %s", new_sources)
 
+    def _refresh_cameras(self) -> None:
+        """Re-emit the current camera sources to force a pipeline rebuild."""
+        self.cameras_changed.emit(list(self._active_sources))
+        self.set_status("Refreshing cameras...")
+        logger.info("Camera inputs refreshed: %s", self._active_sources)
+
     def _open_calibration_wizard(self) -> None:
         """Open the multi-camera calibration wizard."""
         if not hasattr(self, '_grab_frames_fn') or self._grab_frames_fn is None:
@@ -1018,6 +1024,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_add_videos = QtWidgets.QPushButton("\U0001F4C1  Open Video Files...")
         self.btn_add_videos.clicked.connect(self._open_video_files)
 
+        # Refresh cameras button
+        self.btn_refresh_cams = QtWidgets.QPushButton("\U0001F504  Refresh Camera Inputs")
+        self.btn_refresh_cams.clicked.connect(self._refresh_cameras)
+
         self.chk_livelink = QtWidgets.QCheckBox("Send to UE LiveLink")
         self.chk_livelink.setChecked(True)
         self.lbl_fps = QtWidgets.QLabel("FPS: --")
@@ -1028,6 +1038,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ctrl_layout.addRow(self.btn_record)
         ctrl_layout.addRow(self.lbl_rec_time)
         ctrl_layout.addRow(self.btn_add_videos)
+        ctrl_layout.addRow(self.btn_refresh_cams)
         ctrl_layout.addRow(self.chk_livelink)
         ctrl_layout.addRow(self.lbl_fps)
         ctrl_layout.addRow(self.lbl_status)

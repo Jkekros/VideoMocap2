@@ -1,11 +1,11 @@
 """
 ui.calibration_dialog
 =====================
-Guided calibration wizard for multi-camera setups.
+Guided calibration wizard for multi-camera setups using an ArUco cube.
 
 Three steps:
-1. **Configure** — set checkerboard size and square size
-2. **Intrinsic capture** — capture checkerboard frames per camera
+1. **Configure** — set cube edge length
+2. **Intrinsic capture** — capture cube images per camera from many angles
 3. **Extrinsic capture** — capture synchronised frames across all cameras
 4. **Compute & Save**
 """
@@ -22,14 +22,16 @@ import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from camera.calibrate import (
-    DEFAULT_BOARD_SIZE,
-    DEFAULT_SQUARE_SIZE,
+    DEFAULT_CUBE_SIZE,
     DESIRED_EXTRINSIC_FRAMES,
     DESIRED_INTRINSIC_FRAMES,
     MIN_EXTRINSIC_FRAMES,
     MIN_INTRINSIC_FRAMES,
-    draw_checkerboard,
-    find_checkerboard,
+    detect_cube_markers,
+    detect_cube_markers_debug,
+    diagnose_dictionary,
+    draw_cube_markers,
+    generate_cube_net_image,
     run_full_calibration,
     save_calibration,
 )
@@ -63,7 +65,7 @@ class CalibrationWizard(QtWidgets.QDialog):
         parent=None,
     ):
         super().__init__(parent)
-        self.setWindowTitle("Camera Calibration Wizard")
+        self.setWindowTitle("Camera Calibration Wizard — CalibFX Cube")
         self.setMinimumSize(900, 640)
         self.setModal(True)
 
@@ -71,9 +73,7 @@ class CalibrationWizard(QtWidgets.QDialog):
         self._num_cameras = num_cameras
 
         # Calibration parameters
-        self._board_cols = DEFAULT_BOARD_SIZE[0]
-        self._board_rows = DEFAULT_BOARD_SIZE[1]
-        self._square_size = DEFAULT_SQUARE_SIZE
+        self._cube_size = DEFAULT_CUBE_SIZE
 
         # Captured data
         self._intrinsic_images: Dict[int, List[np.ndarray]] = {}
@@ -89,6 +89,10 @@ class CalibrationWizard(QtWidgets.QDialog):
         self._preview_timer = QtCore.QTimer(self)
         self._preview_timer.setInterval(100)  # ~10 fps preview
         self._preview_timer.timeout.connect(self._refresh_preview)
+
+        # Debug window (lazy-created)
+        self._debug_window: Optional[_DebugWindow] = None
+        self._debug_enabled = False
 
         self._build_ui()
         self._set_step(0)
@@ -134,33 +138,159 @@ class CalibrationWizard(QtWidgets.QDialog):
         form.setContentsMargins(20, 20, 20, 20)
 
         info = QtWidgets.QLabel(
-            "Configure your checkerboard pattern.\n"
-            "Print a checkerboard and measure the inner corners and square size."
+            "Configure your CalibFX ArUco calibration cube.\n\n"
+            "Layout: Front & Back 3×3 (IDs 615-623 / 602-610),\n"
+            "Left & Right 2×2 (IDs 624-627 / 611-614), Top 1 (ID 628).\n"
+            "Dictionary: DICT_6X6_1000   |   Default edge: 440 mm."
         )
         info.setWordWrap(True)
         form.addRow(info)
 
-        self._spin_cols = QtWidgets.QSpinBox()
-        self._spin_cols.setRange(3, 20)
-        self._spin_cols.setValue(self._board_cols)
-        form.addRow("Inner corners (columns):", self._spin_cols)
-
-        self._spin_rows = QtWidgets.QSpinBox()
-        self._spin_rows.setRange(3, 20)
-        self._spin_rows.setValue(self._board_rows)
-        form.addRow("Inner corners (rows):", self._spin_rows)
-
-        self._spin_square = QtWidgets.QDoubleSpinBox()
-        self._spin_square.setRange(0.001, 1.0)
-        self._spin_square.setDecimals(4)
-        self._spin_square.setSuffix(" m")
-        self._spin_square.setValue(self._square_size)
-        form.addRow("Square size:", self._spin_square)
+        self._spin_cube_size = QtWidgets.QDoubleSpinBox()
+        self._spin_cube_size.setRange(0.01, 2.0)
+        self._spin_cube_size.setDecimals(3)
+        self._spin_cube_size.setSingleStep(0.01)
+        self._spin_cube_size.setSuffix(" m")
+        self._spin_cube_size.setValue(self._cube_size)
+        form.addRow("Cube edge length:", self._spin_cube_size)
 
         self._lbl_cameras = QtWidgets.QLabel(f"Cameras detected: {self._num_cameras}")
         form.addRow(self._lbl_cameras)
 
+        # Debug toggle
+        self._chk_debug = QtWidgets.QCheckBox("Show Detection Debug Window")
+        self._chk_debug.setToolTip(
+            "Opens a window showing Raw / CLAHE / Bilateral+CLAHE\n"
+            "preprocessing with detected and rejected markers."
+        )
+        self._chk_debug.toggled.connect(self._toggle_debug)
+        form.addRow(self._chk_debug)
+
+        # Diagnose dictionary button
+        btn_diagnose = QtWidgets.QPushButton("Diagnose ArUco Dictionary (grab frame & test all)")
+        btn_diagnose.setToolTip(
+            "Captures a frame and tests every ArUco/AprilTag dictionary\n"
+            "to find which one decodes the markers on your cube."
+        )
+        btn_diagnose.clicked.connect(self._run_dictionary_diagnosis)
+        form.addRow(btn_diagnose)
+
+        # Diagnosis result text
+        self._diag_result = QtWidgets.QTextEdit()
+        self._diag_result.setReadOnly(True)
+        self._diag_result.setMaximumHeight(200)
+        self._diag_result.setStyleSheet("font-family: Consolas, monospace; font-size: 11px;")
+        self._diag_result.setVisible(False)
+        form.addRow(self._diag_result)
+
+        # Print cube net button
+        btn_print = QtWidgets.QPushButton("Save Printable Cube Net (PNG)...")
+        btn_print.clicked.connect(self._save_cube_net)
+        form.addRow(btn_print)
+
+        # Preview of cube net
+        self._cube_net_preview = QtWidgets.QLabel()
+        self._cube_net_preview.setAlignment(QtCore.Qt.AlignCenter)
+        self._cube_net_preview.setMinimumHeight(200)
+        self._cube_net_preview.setStyleSheet("background: #fff; border: 1px solid #888;")
+        form.addRow(self._cube_net_preview)
+
+        # Show initial preview
+        self._update_cube_net_preview()
+
         return page
+
+    def _update_cube_net_preview(self) -> None:
+        """Render a small preview of the cube net."""
+        try:
+            net = generate_cube_net_image(
+                cube_size_mm=self._spin_cube_size.value() * 1000,
+                dpi=72,
+            )
+            rgb = cv2.cvtColor(net, cv2.COLOR_BGR2RGB)
+            h, w, ch = rgb.shape
+            qimg = QtGui.QImage(rgb.data, w, h, w * ch, QtGui.QImage.Format_RGB888)
+            pix = QtGui.QPixmap.fromImage(qimg)
+            scaled = pix.scaled(
+                self._cube_net_preview.size(),
+                QtCore.Qt.KeepAspectRatio,
+                QtCore.Qt.SmoothTransformation,
+            )
+            self._cube_net_preview.setPixmap(scaled)
+        except Exception:
+            pass
+
+    def _save_cube_net(self) -> None:
+        """Export a high-DPI printable cube net PNG."""
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save Cube Net", "aruco_cube_net.png", "PNG Images (*.png)"
+        )
+        if not path:
+            return
+        generate_cube_net_image(
+            cube_size_mm=self._spin_cube_size.value() * 1000,
+            dpi=300,
+            output_path=path,
+        )
+        QtWidgets.QMessageBox.information(
+            self, "Saved", f"Cube net saved to:\n{path}\n\nPrint at 100% scale (no fit-to-page)."
+        )
+
+    # ---- Debug window management ----------------------------------------
+    def _toggle_debug(self, enabled: bool) -> None:
+        self._debug_enabled = enabled
+        if enabled:
+            if self._debug_window is None:
+                self._debug_window = _DebugWindow(parent=None)
+            self._debug_window.show()
+            self._debug_window.raise_()
+        else:
+            if self._debug_window is not None:
+                self._debug_window.hide()
+
+    def _update_debug_window(self, debug_image: np.ndarray) -> None:
+        """Push a new debug composite image to the debug window."""
+        if self._debug_window is not None and self._debug_window.isVisible():
+            self._debug_window.update_image(debug_image)
+
+    def _run_dictionary_diagnosis(self) -> None:
+        """Grab one frame and test all ArUco/AprilTag dictionaries."""
+        try:
+            frames = self._grab_frames()
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Error", f"Cannot grab frames:\n{exc}")
+            return
+
+        if not frames:
+            QtWidgets.QMessageBox.warning(self, "No frames", "No camera frames available.")
+            return
+
+        # Use the first available camera
+        cid = sorted(frames.keys())[0]
+        img = frames[cid]
+
+        self._diag_result.setVisible(True)
+        self._diag_result.setText(f"Running diagnosis on camera {cid}...\nPlease wait...")
+        QtWidgets.QApplication.processEvents()
+
+        report, debug_img = diagnose_dictionary(img)
+
+        self._diag_result.setText(report)
+
+        # Show result in the debug window too
+        if self._debug_window is None:
+            self._debug_window = _DebugWindow(parent=None)
+        self._debug_window.setWindowTitle("Dictionary Diagnosis Result")
+        self._debug_window.update_image(debug_img)
+        self._debug_window.show()
+        self._debug_window.raise_()
+
+    def closeEvent(self, event) -> None:
+        """Clean up the debug window when the wizard closes."""
+        if self._debug_window is not None:
+            self._debug_window.close()
+            self._debug_window = None
+        super().closeEvent(event)
 
     # ---- Page 1: Intrinsic capture --------------------------------------
     def _build_intrinsic_page(self) -> QtWidgets.QWidget:
@@ -168,7 +298,8 @@ class CalibrationWizard(QtWidgets.QDialog):
         layout = QtWidgets.QVBoxLayout(page)
 
         info = QtWidgets.QLabel(
-            "Show the checkerboard to each camera from different angles and distances.\n"
+            "Show the calibration cube to each camera from different angles.\n"
+            "At least one face (with its markers) must be visible per frame.\n"
             "Press 'Capture' or enable 'Auto Capture' to collect frames.\n"
             "Each camera needs at least 10 good frames (20 recommended)."
         )
@@ -193,7 +324,7 @@ class CalibrationWizard(QtWidgets.QDialog):
         layout.addWidget(self._intr_preview, stretch=1)
 
         # Status
-        self._intr_status = QtWidgets.QLabel("Waiting for checkerboard...")
+        self._intr_status = QtWidgets.QLabel("Waiting for cube markers...")
         self._intr_status.setStyleSheet("padding: 4px;")
         layout.addWidget(self._intr_status)
 
@@ -226,8 +357,8 @@ class CalibrationWizard(QtWidgets.QDialog):
         layout = QtWidgets.QVBoxLayout(page)
 
         info = QtWidgets.QLabel(
-            "Place the checkerboard so ALL cameras can see it simultaneously.\n"
-            "Move it to different positions between captures.\n"
+            "Place the calibration cube so ALL cameras can see markers.\n"
+            "Rotate and move it between captures for coverage.\n"
             "Need at least 5 synchronised captures (15 recommended)."
         )
         info.setWordWrap(True)
@@ -241,7 +372,7 @@ class CalibrationWizard(QtWidgets.QDialog):
         layout.addWidget(self._extr_preview, stretch=1)
 
         # Status
-        self._extr_status = QtWidgets.QLabel("Waiting for checkerboard in all cameras...")
+        self._extr_status = QtWidgets.QLabel("Waiting for cube markers in all cameras...")
         self._extr_status.setStyleSheet("padding: 4px;")
         layout.addWidget(self._extr_status)
 
@@ -291,7 +422,7 @@ class CalibrationWizard(QtWidgets.QDialog):
     #  Step navigation
     # ------------------------------------------------------------------
     _STEP_TITLES = [
-        "Step 1 / 4 — Checkerboard Configuration",
+        "Step 1 / 4 — Calibration Cube Configuration",
         "Step 2 / 4 — Intrinsic Calibration (per camera)",
         "Step 3 / 4 — Extrinsic Calibration (all cameras)",
         "Step 4 / 4 — Computing Calibration...",
@@ -338,7 +469,7 @@ class CalibrationWizard(QtWidgets.QDialog):
                         self, "Not enough frames",
                         f"Camera {cid} has only {count} frames "
                         f"(need at least {MIN_INTRINSIC_FRAMES}).\n"
-                        "Please capture more checkerboard frames.",
+                        "Please capture more cube images.",
                     )
                     return
             self._set_step(2)
@@ -359,13 +490,7 @@ class CalibrationWizard(QtWidgets.QDialog):
             self._set_step(self._step - 1)
 
     def _apply_config(self) -> None:
-        self._board_cols = self._spin_cols.value()
-        self._board_rows = self._spin_rows.value()
-        self._square_size = self._spin_square.value()
-
-    @property
-    def _board_size(self) -> Tuple[int, int]:
-        return (self._board_cols, self._board_rows)
+        self._cube_size = self._spin_cube_size.value()
 
     # ------------------------------------------------------------------
     #  Intrinsic capture
@@ -395,17 +520,18 @@ class CalibrationWizard(QtWidgets.QDialog):
             return
 
         img = frames[cid]
-        corners = find_checkerboard(img, self._board_size)
-        if corners is None:
-            self._intr_status.setText("No checkerboard detected — move it into view")
+        detections = detect_cube_markers(img)
+        if detections is None:
+            self._intr_status.setText("No cube markers detected — show a face to the camera")
             return
 
         if cid not in self._intrinsic_images:
             self._intrinsic_images[cid] = []
         self._intrinsic_images[cid].append(img.copy())
         count = len(self._intrinsic_images[cid])
+        n_markers = len(detections)
 
-        self._intr_status.setText(f"Captured frame {count} for camera {cid}")
+        self._intr_status.setText(f"Captured frame {count} for camera {cid} ({n_markers} markers)")
         self._update_intrinsic_ui()
         self._combo_cam.setItemText(cid, f"Camera {cid}  ({count} frames)")
 
@@ -436,13 +562,14 @@ class CalibrationWizard(QtWidgets.QDialog):
             )
             return
 
-        # Check all cameras see the board
+        # Check all cameras see at least one cube face
         all_found = True
         for cid, img in frames.items():
-            if find_checkerboard(img, self._board_size) is None:
+            det = detect_cube_markers(img)
+            if det is None:
                 all_found = False
                 self._extr_status.setText(
-                    f"Checkerboard NOT found in camera {cid} — adjust placement"
+                    f"No cube markers in camera {cid} — adjust placement"
                 )
                 break
 
@@ -486,7 +613,7 @@ class CalibrationWizard(QtWidgets.QDialog):
     #  Live preview
     # ------------------------------------------------------------------
     def _refresh_preview(self) -> None:
-        """Grab frames and show live preview with checkerboard overlay."""
+        """Grab frames and show live preview with ArUco marker overlay."""
         try:
             frames = self._grab_frames()
         except Exception:
@@ -502,19 +629,27 @@ class CalibrationWizard(QtWidgets.QDialog):
         if cid not in frames:
             return
         img = frames[cid].copy()
-        corners = find_checkerboard(img, self._board_size)
-        if corners is not None:
-            img = draw_checkerboard(img, corners, self._board_size, found=True)
-            self._intr_status.setText("Checkerboard detected — press Capture")
+
+        if self._debug_enabled:
+            # Use debug variant that returns all preprocessing panels
+            detections, debug_img = detect_cube_markers_debug(img)
+            self._update_debug_window(debug_img)
+        else:
+            detections = detect_cube_markers(img)
+
+        if detections is not None:
+            img = draw_cube_markers(img, detections)
+            n = len(detections)
+            self._intr_status.setText(f"{n} marker(s) detected — press Capture")
             self._intr_status.setStyleSheet("padding: 4px; color: #00ff88;")
         else:
-            self._intr_status.setText("No checkerboard detected")
+            self._intr_status.setText("No cube markers detected")
             self._intr_status.setStyleSheet("padding: 4px; color: #ff8800;")
 
         self._set_preview_pixmap(self._intr_preview, img)
 
     def _show_extrinsic_preview(self, frames: Dict[int, np.ndarray]) -> None:
-        """Show a grid of all cameras with checkerboard overlay."""
+        """Show a grid of all cameras with ArUco marker overlay."""
         cam_ids = sorted(frames.keys())
         n = len(cam_ids)
         if n == 0:
@@ -532,29 +667,37 @@ class CalibrationWizard(QtWidgets.QDialog):
 
         for idx, cid in enumerate(cam_ids):
             img = frames[cid].copy()
-            corners = find_checkerboard(img, self._board_size)
-            if corners is not None:
-                img = draw_checkerboard(img, corners, self._board_size, found=True)
+
+            # Use debug detection for the first camera if debug is on
+            if self._debug_enabled and idx == 0:
+                detections, debug_img = detect_cube_markers_debug(img)
+                self._update_debug_window(debug_img)
+            else:
+                detections = detect_cube_markers(img)
+
+            if detections is not None:
+                img = draw_cube_markers(img, detections)
             else:
                 all_found = False
-                # Red border for missing board
+                # Red border for missing markers
                 cv2.rectangle(img, (0, 0), (img.shape[1]-1, img.shape[0]-1),
                               (0, 0, 255), 4)
 
             # Resize to cell
             cell = cv2.resize(img, (cell_w, cell_h))
             # Camera label
-            cv2.putText(cell, f"Cam {cid}", (8, 24),
+            n_markers = len(detections) if detections else 0
+            cv2.putText(cell, f"Cam {cid} ({n_markers}m)", (8, 24),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
 
             r, c = divmod(idx, cols)
             canvas[r*cell_h:(r+1)*cell_h, c*cell_w:(c+1)*cell_w] = cell
 
         if all_found:
-            self._extr_status.setText("All cameras see the board — press Capture")
+            self._extr_status.setText("All cameras see the cube — press Capture")
             self._extr_status.setStyleSheet("padding: 4px; color: #00ff88;")
         else:
-            self._extr_status.setText("Board not visible in all cameras")
+            self._extr_status.setText("Cube not visible in all cameras")
             self._extr_status.setStyleSheet("padding: 4px; color: #ff8800;")
 
         self._set_preview_pixmap(self._extr_preview, canvas)
@@ -577,8 +720,7 @@ class CalibrationWizard(QtWidgets.QDialog):
         """Run the full calibration in a worker thread."""
         self._compute_log.clear()
         self._log("Starting calibration...")
-        self._log(f"Board: {self._board_cols}×{self._board_rows}, "
-                  f"square: {self._square_size*1000:.1f} mm")
+        self._log(f"Cube: {self._cube_size*1000:.1f} mm edge")
         self._log(f"Cameras: {self._num_cameras}")
         for cid in sorted(self._intrinsic_images.keys()):
             self._log(f"  Camera {cid}: {len(self._intrinsic_images[cid])} intrinsic frames")
@@ -589,8 +731,7 @@ class CalibrationWizard(QtWidgets.QDialog):
         self._worker = _CalibWorker(
             self._intrinsic_images,
             self._sync_frames,
-            self._board_size,
-            self._square_size,
+            self._cube_size,
         )
         self._worker.log_message.connect(self._log)
         self._worker.finished_ok.connect(self._on_calib_done)
@@ -630,6 +771,67 @@ class CalibrationWizard(QtWidgets.QDialog):
 
 
 # -----------------------------------------------------------------------
+#  Debug / diagnostic window
+# -----------------------------------------------------------------------
+class _DebugWindow(QtWidgets.QWidget):
+    """Floating window showing ArUco detection preprocessing variants.
+
+    Displays Raw | CLAHE | Bilateral+CLAHE side-by-side with detected
+    markers (green), rejected candidates (red), and a merged summary.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent, QtCore.Qt.Window)
+        self.setWindowTitle("ArUco Detection — Debug View")
+        self.setMinimumSize(960, 360)
+        self.resize(1280, 480)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+
+        # Image label (scrollable would be overkill — just scale to fit)
+        self._label = QtWidgets.QLabel()
+        self._label.setAlignment(QtCore.Qt.AlignCenter)
+        self._label.setStyleSheet("background: #111; border: 1px solid #333;")
+        self._label.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding
+        )
+        layout.addWidget(self._label)
+
+        # Legend bar
+        legend = QtWidgets.QLabel(
+            "<span style='color:#00ff64'>■</span> Cube marker&nbsp;&nbsp;"
+            "<span style='color:#00b4ff'>■</span> Other marker&nbsp;&nbsp;"
+            "<span style='color:#c80000'>■</span> Rejected candidate"
+        )
+        legend.setStyleSheet("font-size: 11px; padding: 2px 4px;")
+        layout.addWidget(legend)
+
+        self._last_image: Optional[np.ndarray] = None
+
+    def update_image(self, bgr: np.ndarray) -> None:
+        """Display a new debug composite image."""
+        self._last_image = bgr
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb.shape
+        bytes_per_line = w * ch
+        qimg = QtGui.QImage(rgb.data, w, h, bytes_per_line, QtGui.QImage.Format_RGB888)
+        pix = QtGui.QPixmap.fromImage(qimg)
+        scaled = pix.scaled(
+            self._label.size(),
+            QtCore.Qt.KeepAspectRatio,
+            QtCore.Qt.SmoothTransformation,
+        )
+        self._label.setPixmap(scaled)
+
+    def resizeEvent(self, event) -> None:
+        """Re-scale the image when the window is resized."""
+        super().resizeEvent(event)
+        if self._last_image is not None:
+            self.update_image(self._last_image)
+
+
+# -----------------------------------------------------------------------
 #  Worker thread for calibration computation
 # -----------------------------------------------------------------------
 class _CalibWorker(QtCore.QThread):
@@ -641,14 +843,12 @@ class _CalibWorker(QtCore.QThread):
         self,
         intrinsic_images: Dict[int, List[np.ndarray]],
         sync_frames: List[Dict[int, np.ndarray]],
-        board_size: Tuple[int, int],
-        square_size: float,
+        cube_size: float,
     ):
         super().__init__()
         self._intrinsic_images = intrinsic_images
         self._sync_frames = sync_frames
-        self._board_size = board_size
-        self._square_size = square_size
+        self._cube_size = cube_size
 
     def run(self) -> None:
         try:
@@ -660,8 +860,7 @@ class _CalibWorker(QtCore.QThread):
             calib = run_full_calibration(
                 intrinsic_images=self._intrinsic_images,
                 sync_frames=self._sync_frames,
-                board_size=self._board_size,
-                square_size=self._square_size,
+                cube_size=self._cube_size,
             )
 
             cal_logger.removeHandler(handler)
